@@ -165,15 +165,12 @@ async function renderNext() {
 
 function register(index) {
   mounted.add(index);
+  // Keep the indexed outline labels. Rendered text drops image alt text
+  // and concatenates MathML operands when a chunk is mounted.
   for (const block of chunks[index].children) {
     const id = +block.dataset.id;
     blocks[id] = block;
     block.classList.toggle("active", id === current);
-    const title = block.firstElementChild;
-    if (title?.matches("h1,h2,h3,h4,h5,h6")) {
-      const heading = headings[firstWhere(headings, h => h.i >= id)];
-      if (heading?.i === id) heading.button.textContent = title.textContent;
-    }
   }
   if (article.dataset.images === "on") {
     for (const code of chunks[index].querySelectorAll('pre > code[class~="language-mermaid" i]')) {

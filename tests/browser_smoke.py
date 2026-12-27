@@ -165,11 +165,42 @@ def check_local_links(browser):
         assert read_selection()["text"] == "中文"
 
 
+def check_outline(browser):
+    root = Path(os.environ["XDG_RUNTIME_DIR"])
+    doc = root / "headings.md"
+    shutil.copy(ROOT / "waves.png", root / "waves.png")
+    formula = r"面积 $\frac{1}{2}$"
+    doc.write_text("# Intro\n\n" + "paragraph\n\n" * 130 +
+                   "## ![波形图](waves.png) {#chart}\n\n## " + formula)
+    for images in ("auto", "off"):
+        with reader(doc, "--images", images) as (url, _):
+            page = browser.new_page()
+            page.set_default_timeout(4000)
+            requests = []
+            page.on("request", lambda req: requests.append(req.url))
+            page.goto(url)
+            buttons = page.locator("#outline button")
+            labels = ["Intro", "波形图", formula]
+            assert buttons.all_text_contents() == labels
+            assert url + "STIXTwoMath.otf" not in requests
+            buttons.nth(1).click()
+            page.locator('.block.active[data-id="131"]').wait_for()
+            assert page.url.endswith("#chart")
+            assert buttons.all_text_contents() == labels
+            buttons.last.click()
+            page.locator(".block.active mfrac").wait_for()
+            page.evaluate("() => document.fonts.ready")
+            assert requests.count(url + "STIXTwoMath.otf") == 1
+            assert buttons.all_text_contents() == labels
+            page.close()
+
+
 def check():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
         check_terminal_launch(browser)
         check_local_links(browser)
+        check_outline(browser)
         check_reader(browser)
         browser.close()
 
