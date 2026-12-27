@@ -312,6 +312,15 @@ impl Index {
                 Event::Start(Tag::Image { dest_url, .. }) => {
                     write!(out, "![{}]({dest_url})", alt_text(&mut events)).unwrap()
                 }
+                // Tight list items have no paragraph end before a nested block.
+                Event::Start(
+                    Tag::List(_)
+                    | Tag::BlockQuote(_)
+                    | Tag::CodeBlock(_)
+                    | Tag::Table(_)
+                    | Tag::Heading { .. }
+                    | Tag::HtmlBlock,
+                ) if !out.is_empty() && !out.ends_with('\n') => out.push('\n'),
                 Event::Rule => out.push_str("---\n"),
                 Event::SoftBreak => out.push(' '),
                 Event::End(TagEnd::TableCell) => out.push('\t'),
@@ -623,6 +632,16 @@ mod tests {
                 .filter(|e| matches!(e, Event::InlineMath(_)))
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn tight_list_literals_separate_nested_blocks() {
+        let s = "- parent\n  - child\n  - next\n- example\n  ~~~sh\n  echo ok\n  ~~~\n- text\n  > quote";
+        let doc = Index::build(s.into(), 64);
+        assert_eq!(
+            doc.literal(0),
+            "parent\nchild\nnext\nexample\necho ok\ntext\nquote"
         );
     }
 

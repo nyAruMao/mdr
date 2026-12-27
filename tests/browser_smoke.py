@@ -111,11 +111,11 @@ def check_local_links(browser):
     second = folder / "docs" / "README en.md"
     (root / "other.md").write_text("# Outside")
     (folder / "escape.md").symlink_to(root / "other.md")
-    first.write_text("# 中文 {#start}\n\n[English](docs/README%20en.md#install) · "
+    first.write_text("# 中文 {#start}\n\n[English](docs/README%20en.md#Install%20Here) · "
                      "[目录](#start) · [Spec](https://spec.commonmark.org/)\n\n"
                      "[out](%2e%2e/other.md) [link](escape.md) [missing](missing.md)")
     second.write_text("# English\n\n" + "paragraph\n\n" * 130 +
-                      "## Install\n\n[中文](../README.md#start)")
+                      "## Install Here\n\n[中文](../README.md#start)")
     with reader(first) as (url, sid):
         page = browser.new_page()
         page.set_default_timeout(4000)
@@ -131,7 +131,7 @@ def check_local_links(browser):
         page.keyboard.press("V")
         page.wait_for_selector("#identifier.live")
         selection = read_selection(sid)
-        assert selection["text"] == "Install" and selection["document"] == str(second)
+        assert selection["text"] == "Install Here" and selection["document"] == str(second)
         page.keyboard.press("Escape")
         page.keyboard.press("Backspace")
         page.locator('.block.active[data-id="1"]').wait_for()
@@ -144,7 +144,7 @@ def check_local_links(browser):
         page.close()
 
     with terminal_smoke.reader(first) as frame:
-        assert "→".encode() in frame.first and "↗".encode() in frame.first
+        assert frame.first.count("→".encode()) == 1 and "↗".encode() in frame.first
         frame(b"jjV")
         original = read_selection()
         assert original["text"] == "English · 目录 · Spec", original
@@ -153,13 +153,13 @@ def check_local_links(browser):
         frame(b"V")
         current = read_selection()
         assert current["session_id"] == original["session_id"]
-        assert current["text"] == "Install" and current["document"] == str(second)
+        assert current["text"] == "Install Here" and current["document"] == str(second)
         frame(b"\033")
         frame(b"\x0fV")
         assert read_selection()["text"] == original["text"]
         frame(b"\033")
         frame(b"\tV")
-        assert read_selection()["text"] == "Install"
+        assert read_selection()["text"] == "Install Here"
         frame(b"\033")
         frame(b"jj\rV")
         assert read_selection()["text"] == "中文"

@@ -307,8 +307,14 @@ article.addEventListener("click", event => {
 async function restoreLocation(state) {
   let id = state?.block;
   if (id === undefined && location.hash) {
-    try { id = anchors.get(decodeURIComponent(location.hash.slice(1))); }
-    catch { return; }
+    try {
+      // Match Index::resolve: prefer explicit IDs, then normalize title text.
+      const key = decodeURIComponent(location.hash.slice(1));
+      const slug = key.replace(/[^\p{Alphabetic}\p{Number}_\s-]/gu, "")
+                      .trim().replace(/\s+/gu, "-").toLowerCase() || "section";
+      id = anchors.get(key) ?? anchors.get(slug);
+    } catch { return; }
+    if (id === undefined) message("未找到目标章节");
   }
   if (id === undefined || !await jump(id)) return;
   if (state?.offset != null && blocks[id]) {
