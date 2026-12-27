@@ -113,7 +113,9 @@ td .math-inline, th .math-inline { white-space: nowrap }
 .align-center { text-align: center }
 .align-right { text-align: right }
 .table-scroll { overflow-x: auto }
-.math-inline { display: inline-block; vertical-align: middle; margin-inline: .1em;
+/* Grid passes the MathML baseline through a horizontal scroll container.
+   A scrolling inline-block would align its bottom edge with the text. */
+.math-inline { display: inline-grid; vertical-align: baseline; margin-inline: .1em;
   max-width: calc(100% - .2em); overflow-x: auto; line-height: normal }
 .math-block { display: block; padding: .7em 0; font-size: 1.25em; overflow-x: auto }
 @font-face {

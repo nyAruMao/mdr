@@ -195,12 +195,53 @@ def check_outline(browser):
             page.close()
 
 
+def check_inline_math(browser):
+    doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "inline.md"
+    sample = r"文字 0123 $0123$ text $x_i^2$、$x = \sqrt{2}$ 和 $y = \frac{1}{1+x^2}$。"
+    doc.write_text(sample + "\n\n行内 $" + "a+" * 80 + "b$ 公式")
+    with reader(doc) as (url, sid):
+        page = browser.new_page()
+        page.set_default_timeout(3000)
+        page.goto(url)
+        first = page.locator("article p").first
+        for width in (1100, 360):
+            page.set_viewport_size({"width": width, "height": 740})
+            # Compare actual glyph positions with native inline MathML on the
+            # same line. Container centers differ for fractions and scripts.
+            offsets = first.locator(".math-inline").evaluate_all("""async nodes => {
+                await document.fonts.ready;
+                return nodes.map(node => {
+                    const line = document.createElement("span");
+                    line.style.cssText = "position:fixed; visibility:hidden; width:max-content; white-space:nowrap";
+                    const wrapped = node.cloneNode(true);
+                    const native = node.querySelector("math").cloneNode(true);
+                    line.append("Text", wrapped, native);
+                    node.before(line);
+                    const top = el => el.querySelector("mi, mn").getBoundingClientRect().top;
+                    const offset = top(wrapped) - top(native);
+                    line.remove();
+                    return offset;
+                });
+            }""")
+            assert len(offsets) == 4 and all(abs(y) < 0.5 for y in offsets), offsets
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+            assert page.locator(".math-inline").last.evaluate("""el => {
+                el.scrollLeft = 50;
+                return el.scrollLeft > 0;
+            }""")
+        first.evaluate("p => getSelection().selectAllChildren(p)")
+        page.wait_for_selector("#identifier.live")
+        assert read_selection(sid)["text"] == sample
+        page.close()
+
+
 def check():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
         check_terminal_launch(browser)
         check_local_links(browser)
         check_outline(browser)
+        check_inline_math(browser)
         check_reader(browser)
         browser.close()
 
