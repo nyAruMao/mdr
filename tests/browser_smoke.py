@@ -368,28 +368,54 @@ def check_reader(browser):
             keys("Escape")
             wait(None)
             assert page.locator(".block").count() <= 128
-            # Motion keys typed during a cold jump must apply to its destination.
+            # Delay both chunk loading and selection publication. Record copies
+            # in the page so a regression cannot touch the desktop clipboard.
             page.evaluate("""() => {
+                window.copies = [];
+                navigator.clipboard.writeText = async text => copies.push(text);
+                document.addEventListener("copy", event => {
+                    event.preventDefault();
+                    copies.push(getSelection().toString());
+                });
                 const original = window.fetch;
                 window.fetch = async (path, options) => {
-                    if (path.startsWith("chunk/")) await new Promise(r => setTimeout(r, 100));
+                    if (path.startsWith("chunk/") || path === "selection" && options?.method === "POST") {
+                        await new Promise(r => setTimeout(r, 100));
+                    }
+                    if (window.holdCopy && path === "selection" && !options) {
+                        const response = await original(path, options);
+                        await new Promise(r => window.releaseCopy = r);
+                        return response;
+                    }
                     return original(path, options);
                 };
             }""")
-            keys("g", "g", "V", "G")
+            keys("g", "g", "V", "G", "Control+c")
             item = wait("para-1023")
             assert (item["first_block"], item["last_block"]) == (0, 1023), item
+            page.wait_for_function("() => copies.length === 1")
+            assert page.evaluate("copies[0]") == entire["text"]
+            keys("k", "Control+c")
+            page.wait_for_function("() => copies.length === 2")
+            assert page.evaluate("copies[1]") == entire["text"].removesuffix("\n\npara-1023")
+            item = read_selection(sid)
+            assert item["last_block"] == 1022
             keys("o", "j")
             page.wait_for_function('() => document.querySelector(".active")?.dataset.id === "1"')
             page.wait_for_function('id => document.querySelector("#identifier").textContent !== id', arg=item["selection_id"])
             assert wait("Go to end")["first_block"] == 1
+            page.evaluate("window.holdCopy = true")
+            keys("Control+c")
+            page.wait_for_function("() => typeof window.releaseCopy === 'function'")
             keys("Escape")
+            page.evaluate("window.releaseCopy()")
             wait(None)
             page.locator('.block[data-id="1023"]').wait_for(state="detached")
             keys("G", "v")
             assert wait("p")["first_block"] == 1023
             keys("Escape")
             wait(None)
+            assert page.evaluate("copies.length") == 2
             assert not errors, errors
             page.close()
         table = long_doc.with_name("table.md")

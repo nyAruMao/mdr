@@ -260,7 +260,7 @@ function reset() {
   updateTools();
 }
 
-let navigation = 0, generation = 0, keyQueue = Promise.resolve();
+let navigation = 0, generation = 0, keysPending = 0, keyQueue = Promise.resolve();
 async function jump(i, remember = false) {
   const token = ++navigation;
   if (!blocks[i] && !await ensure(i)) return;
@@ -559,16 +559,29 @@ function extractText(range) {
 }
 
 const identifier = $("#identifier");
-let frame = 0, sequence = 0;
+let frame = 0, sequence = 0, publishing;
 function flushSelection() {
   cancelAnimationFrame(frame);
   frame = 0;
-  if (mode === "V") {
-    sync({first: Math.min(anchor, current), last: Math.max(anchor, current), position: "V"});
-  } else sync(inReader() ? selectedRange() : null);
+  const data = mode === "V"
+    ? {first: Math.min(anchor, current), last: Math.max(anchor, current), position: "V"}
+    : inReader() ? selectedRange() : null;
+  publishing = sync(data);
 }
 function scheduleSync() {
   if (!frame) frame = requestAnimationFrame(flushSelection);
+}
+
+// A copy can arrive before the next animation frame, or while the server
+// is still acknowledging a previous endpoint. Wait for the latest revision.
+async function publishedId() {
+  let request;
+  do {
+    if (frame) flushSelection();
+    request = publishing;
+    await request;
+  } while (frame || request !== publishing);
+  return identifier.textContent;
 }
 
 async function sync(data, leaving = false) {
@@ -599,6 +612,7 @@ async function sync(data, leaving = false) {
   }
 }
 addEventListener("pagehide", () => {
+  cancelMotions();
   cancelAnimationFrame(frame);
   frame = 0;
   sync(null, true);
@@ -611,7 +625,10 @@ document.addEventListener("visibilitychange", () => {
 identifier.onmousedown = event => event.preventDefault();
 identifier.onclick = async () => {
   try {
-    await navigator.clipboard.writeText(identifier.textContent);
+    const epoch = generation;
+    const id = await publishedId();
+    if (epoch !== generation) return;
+    await navigator.clipboard.writeText(id);
     message("已复制 ID");
   } catch {
     message("无法访问剪贴板");
@@ -626,16 +643,24 @@ function cancelMotions() {
   generation++;
   navigation++;
   pendingG = false;
+  keysPending = 0;
   keyQueue = Promise.resolve();
 }
 document.addEventListener("pointerdown", cancelMotions, true);
 
 document.addEventListener("keydown", async event => {
-  if (virtual && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c") {
+  if ((virtual || keysPending) && (event.ctrlKey || event.metaKey) && !event.altKey &&
+      !event.shiftKey && event.key.toLowerCase() === "c") {
     event.preventDefault();
-    const requested = identifier.textContent;
+    // During a cold ggVG, the native range may still be just the first block.
+    const motions = keyQueue;
     try {
+      await motions;
+      if (motions !== keyQueue || !mode) return;
+      const requested = await publishedId();
+      if (motions !== keyQueue || requested === identifier.dataset.session) return;
       const result = await (await fetch("selection")).json();
+      if (motions !== keyQueue) return;
       if (!result || result.selection_id !== requested || requested !== identifier.textContent) {
         return message("选区已变化，请重新复制");
       }
@@ -657,11 +682,14 @@ document.addEventListener("keydown", async event => {
   }
   event.preventDefault();
   const epoch = generation;
+  keysPending++;
   keyQueue = keyQueue.then(() => {
     if (epoch === generation) return motion(key, event.repeat, epoch);
   }).catch(error => {
     console.error(error);
     message("移动失败，请重试");
+  }).finally(() => {
+    if (epoch === generation) keysPending--;
   });
 });
 
