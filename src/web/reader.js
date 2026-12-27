@@ -336,7 +336,12 @@ addEventListener("scroll", progress, {passive: true});
 addEventListener("resize", progress);
 progress();
 setCurrent(0);
+const initialBlock = new URLSearchParams(location.search).get("block");
 if (location.hash || history.state) restoreLocation(history.state);
+else if (initialBlock !== null && /^\d+$/.test(initialBlock) && +initialBlock < totalBlocks) {
+  history.replaceState({block: +initialBlock}, "", location.pathname);
+  restoreLocation(history.state);
+}
 
 function inReader() {
   return selection.rangeCount && !selection.isCollapsed &&

@@ -124,7 +124,23 @@ def check(temp):
         frame(mouse(0, 9, 3) + mouse(32, 11, 3) + mouse(0, 11, 3, True))
         assert query("--selection")["text"] == "326"
     with reader(ROOT / "demo.md", "--images", "kitty") as frame:
+        assert b"TOC" in frame(b"t")
+        assert b"\033_Ga=t" in frame(b"jj")
+        frame(b"t")
         assert b"\033_Ga=t" in frame(b"G")
+    path.write_text("# First\n\nalpha beta\n\n" + "body\n\n" * 30 + "## Last")
+    with reader(path) as frame:
+        frame(b"jjwbv")
+        assert query("--selection")["text"] == "a"
+        frame(b"\033")
+        assert b"body" in frame(b"\x04")
+        assert b"First" in frame(b"\x15")
+        frame(b"tj\r")
+        frame(b"V")
+        assert query("--selection")["text"] == "Last"
+        frame(b"\033")
+        assert b"First" in frame(b"\x0f")
+        assert b"Last" in frame(b"\t")
     assert not query("--sessions")
 
 

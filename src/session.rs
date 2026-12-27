@@ -36,7 +36,7 @@ struct Live {
     range: Option<Span>,
 }
 pub struct Session {
-    pub doc: Index,
+    pub doc: Arc<Index>,
     pub path: PathBuf,
     pub base: PathBuf,
     pub sid: String,
@@ -44,9 +44,14 @@ pub struct Session {
     live: Mutex<Live>,
 }
 impl Session {
-    pub fn new(doc: Index, path: PathBuf, base: PathBuf, view: &'static str) -> Self {
+    pub fn new(
+        doc: impl Into<Arc<Index>>,
+        path: PathBuf,
+        base: PathBuf,
+        view: &'static str,
+    ) -> Self {
         Self {
-            doc,
+            doc: doc.into(),
             path,
             base,
             sid: random(6),

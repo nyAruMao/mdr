@@ -96,6 +96,32 @@ impl Row {
     pub fn blank(&self) -> bool {
         self.graphic.is_none() && self.runs.iter().all(|r| r.text.trim().is_empty())
     }
+    // Like Vim, separate identifiers from runs of punctuation. CJK and emoji
+    // provide individual stops. A soft wrap is not itself a word boundary.
+    pub fn word_starts(&self, previous: Option<&Row>) -> impl Iterator<Item = usize> {
+        fn class(g: &str) -> u8 {
+            let c = g.chars().next().unwrap();
+            if c.is_whitespace() {
+                0
+            } else if g.width() > 1 && !c.is_ascii() {
+                3
+            } else if c.is_alphanumeric() || c == '_' {
+                1
+            } else {
+                2
+            }
+        }
+        let mut last = previous
+            .filter(|_| self.soft)
+            .and_then(|r| r.cells().last())
+            .map_or(0, |(_, g, _)| class(g));
+        self.cells().filter_map(move |(x, g, _)| {
+            let kind = class(g);
+            let start = kind > 0 && (kind == 3 || kind != last);
+            last = kind;
+            start.then_some(x)
+        })
+    }
     fn cells(&self) -> impl Iterator<Item = (usize, &str, &Style)> {
         self.runs
             .iter()

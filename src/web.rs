@@ -13,7 +13,7 @@ use std::{
     fmt::Write as _,
     io::{Read, Write},
     process::{Command, Stdio},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, OnceLock, atomic::Ordering},
     thread,
     time::Duration,
 };
@@ -217,7 +217,7 @@ struct Reader {
     state: Arc<Session>,
     host: String,
     prefix: String,
-    initial: String,
+    initial: OnceLock<String>,
     images: bool,
 }
 impl Reader {
@@ -275,7 +275,20 @@ impl Reader {
             return fail(req, 405);
         }
         let (mime, data) = match path {
-            "" => (HTML, self.initial.clone()),
+            path if path.is_empty()
+                || path
+                    .strip_prefix("?block=")
+                    .is_some_and(|n| n.parse::<usize>().is_ok()) =>
+            {
+                // First-chunk math and image work belongs on the HTTP thread,
+                // never on the terminal's input loop.
+                (
+                    HTML,
+                    self.initial
+                        .get_or_init(|| page(state, self.images))
+                        .clone(),
+                )
+            }
             "reader.js" => (JS, include_str!("web/reader.js").to_owned()),
             "diagram-worker.js" if self.images => {
                 (JS, include_str!("web/diagram-worker.js").to_owned())
@@ -309,47 +322,89 @@ impl Reader {
     }
 }
 
-pub fn serve(state: Arc<Session>, images: bool, open: bool) -> Result<()> {
+fn start(state: Arc<Session>, images: bool) -> Result<(String, impl FnOnce() + Send + 'static)> {
     let server = Arc::new(Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?);
     let host = server.server_addr().to_string();
     let prefix = format!("/{}/", session::random(24));
     let url = format!("http://{host}{prefix}");
     let reader = Arc::new(Reader {
-        initial: page(&state, images),
+        initial: OnceLock::new(),
         state,
         host,
         prefix,
         images,
     });
+    Ok((url, move || {
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while !STOP.load(Ordering::Relaxed) {
+                        match server.recv_timeout(Duration::from_millis(150)) {
+                            Ok(Some(req)) => reader.handle(req),
+                            Ok(None) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+    }))
+}
+
+fn open_browser(url: &str) -> std::io::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(opener)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
+pub fn serve(state: Arc<Session>, images: bool, open: bool) -> Result<()> {
+    let (url, run) = start(state, images)?;
     println!("{url}");
     std::io::stdout().flush()?;
-    if open {
-        let opener = if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        };
-        match Command::new(opener).arg(&url).stdin(Stdio::null()).spawn() {
-            Ok(mut child) => {
-                thread::spawn(move || child.wait());
-            }
-            Err(e) => eprintln!("mdr: {opener}: {e}"),
-        }
+    if open && let Err(e) = open_browser(&url) {
+        eprintln!("mdr: {e}");
     }
-    thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                while !STOP.load(Ordering::Relaxed) {
-                    match server.recv_timeout(Duration::from_millis(150)) {
-                        Ok(Some(req)) => reader.handle(req),
-                        Ok(None) => continue,
-                        Err(_) => break,
-                    }
-                }
-            });
-        }
-    });
+    run();
     Ok(())
+}
+
+// Keep a single browser session per pager. Share the immutable document
+// snapshot but never let a browser selection overwrite a terminal one.
+pub struct Companion {
+    url: String,
+    _socket: session::Publisher,
+}
+
+impl Companion {
+    pub fn start(source: &Session, images: bool) -> Result<Self> {
+        let state = Arc::new(Session::new(
+            source.doc.clone(),
+            source.path.clone(),
+            source.base.clone(),
+            "html",
+        ));
+        let (url, run) = start(state.clone(), images)?;
+        let socket = session::publish(&state)?;
+        thread::Builder::new().name("mdr-html".into()).spawn(run)?;
+        Ok(Self {
+            url,
+            _socket: socket,
+        })
+    }
+
+    pub fn open(&self, block: usize) -> std::io::Result<()> {
+        open_browser(&format!("{}?block={block}", self.url))
+    }
 }
 
 #[cfg(test)]

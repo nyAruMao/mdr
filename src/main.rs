@@ -129,7 +129,12 @@ fn run() -> Result<()> {
     if args.html {
         web::serve(state, images, !args.no_open)
     } else {
-        pager::run(&state, cfg, !args.no_mouse)?;
+        pager::run(
+            &state,
+            cfg,
+            !args.no_mouse,
+            !matches!(args.images, Images::Off),
+        )?;
         Ok(())
     }
 }

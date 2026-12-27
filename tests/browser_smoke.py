@@ -9,6 +9,10 @@ from contextlib import contextmanager
 import subprocess
 import json
 import signal
+import sys
+from unittest.mock import patch
+
+import terminal_smoke
 
 from playwright.sync_api import sync_playwright
 
@@ -34,10 +38,63 @@ def reader(path, *args):
         proc.wait(timeout=4)
 
 
+def check_terminal_launch(browser):
+    # Capture the system opener argument instead of launching the desktop browser.
+    root = Path(os.environ["XDG_RUNTIME_DIR"])
+    doc = root / "launch.md"
+    doc.write_text("# Start\n\n" + "alpha beta\n\n" * 130 + "## Destination\n\nlast")
+    opened = root / "opened"
+    opener = root / ("open" if sys.platform == "darwin" else "xdg-open")
+    opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$XDG_RUNTIME_DIR/opened"\n')
+    opener.chmod(0o700)
+
+    def url(index):
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            if opened.exists():
+                urls = opened.read_text().splitlines()
+                if len(urls) > index:
+                    return urls[index]
+            page.wait_for_timeout(20)
+        raise AssertionError("browser opener was not called")
+
+    page = browser.new_page()
+    page.set_default_timeout(3000)
+    with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), terminal_smoke.reader(doc) as frame:
+        terminal = json.loads(subprocess.check_output([BIN, "--sessions"]))
+        assert len(terminal) == 1
+        sid = terminal[0]["session_id"]
+        frame(b"jjwv")
+        assert read_selection(sid)["text"] == "b"
+        assert b"TOC" in frame(b"tj")
+        frame(b"O")
+        first = url(0)
+        assert first.endswith("?block=131")
+        page.goto(first)
+        page.locator('.block.active[data-id="131"]').wait_for()
+        page.keyboard.press("V")
+        page.wait_for_selector("#identifier.live")
+        web = page.locator("#identifier").get_attribute("data-session")
+        assert web != sid and read_selection(web)["text"] == "Destination"
+        assert read_selection(sid)["text"] == "b"
+        frame(b"tO")
+        assert url(1) == first.split("?")[0] + "?block=1"
+        assert len(json.loads(subprocess.check_output([BIN, "--sessions"]))) == 2
+        page.close()
+    assert not json.loads(subprocess.check_output([BIN, "--sessions"]))
+
+
 def check():
-    doc = ROOT / "demo.md"
-    with reader(doc) as (url, sid), sync_playwright() as playwright:
+    with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
+        check_terminal_launch(browser)
+        check_reader(browser)
+        browser.close()
+
+
+def check_reader(browser):
+    doc = ROOT / "demo.md"
+    with reader(doc) as (url, sid):
         page = browser.new_page(viewport={"width": 1300, "height": 850})
         page.set_default_timeout(3000)
         errors = []
@@ -246,7 +303,6 @@ sequenceDiagram
                 assert all(url.startswith((chart_url, "data:")) for url in requests), requests
                 assert not errors, errors
                 page.close()
-        browser.close()
 
 
 if __name__ == "__main__":

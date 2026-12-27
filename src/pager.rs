@@ -1,17 +1,18 @@
 //! Terminal viewport. A position is always relative to one document block,
 //! so jumping or dragging across evicted layouts does not pin the entire range.
+mod keys;
+mod toc;
 use crate::{
     STOP,
     layout::{self, Config, Point, Row, Selection},
     session::{Session, Span},
+    web,
 };
 use crossterm::{
-    event::{
-        self, Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers as Mods, MouseButton,
-        MouseEvent, MouseEventKind as Mouse,
-    },
+    event::{self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind as Mouse},
     terminal,
 };
+use keys::Action;
 use lru::LruCache;
 use std::{
     collections::{HashMap, VecDeque},
@@ -77,6 +78,8 @@ struct Pager<'a> {
     anchor: Option<(Point, bool)>,
     drag: Option<Point>,
     history: VecDeque<(Point, Point)>,
+    future: Vec<(Point, Point)>,
+    toc: Option<usize>,
     choice: Option<usize>,
     message: String,
     pending_g: bool,
@@ -95,6 +98,8 @@ impl<'a> Pager<'a> {
             anchor: None,
             drag: None,
             history: VecDeque::new(),
+            future: vec![],
+            toc: None,
             choice: None,
             message: String::new(),
             pending_g: false,
@@ -104,7 +109,10 @@ impl<'a> Pager<'a> {
     }
     fn rows(&mut self, i: usize) -> &[Row] {
         let s = self.s;
-        let cfg = self.cfg;
+        let cfg = Config {
+            width: self.cfg.width.saturating_sub(self.sidebar_width()).max(2),
+            ..self.cfg
+        };
         self.cache.get_or_insert(i, || {
             if i >= s.doc.len() {
                 return vec![Row::default()];
@@ -154,7 +162,7 @@ impl<'a> Pager<'a> {
         q
     }
     fn page(&mut self) -> Vec<Point> {
-        let mut points = vec![self.top];
+        let mut points = vec![self.preview_start()];
         while points.len() < self.cfg.height {
             let Some(p) = self.next(*points.last().unwrap(), true) else {
                 break;
@@ -177,7 +185,11 @@ impl<'a> Pager<'a> {
             ..p
         });
     }
-    fn jump(&mut self, block: usize) {
+    fn jump_to(&mut self, block: usize) {
+        self.remember(Point {
+            block,
+            ..Point::default()
+        });
         self.goal = 0;
         self.cursor = Point {
             block,
@@ -217,6 +229,9 @@ impl<'a> Pager<'a> {
             .map(|(p, linewise)| Selection::new(p, self.cursor, linewise, self.cfg))
     }
     fn sync(&mut self) -> String {
+        if self.toc.is_some() {
+            return self.s.sid.clone();
+        }
         let range = self
             .selection()
             .filter(|r| r.a.line() != r.b.line() || !self.row(r.a).blank());
@@ -229,15 +244,28 @@ impl<'a> Pager<'a> {
             self.message = format!("Missing target {href}");
             return;
         };
+        self.anchor = None;
+        self.jump_to(target);
+    }
+    fn remember(&mut self, target: Point) {
+        if self.anchor.is_some() || target == self.cursor {
+            return;
+        }
         if self.history.len() == 128 {
             self.history.pop_front();
         }
         self.history.push_back((self.cursor, self.top));
-        self.anchor = None;
-        self.jump(target);
+        self.future.clear();
     }
-    fn back(&mut self) {
-        if let Some((p, top)) = self.history.pop_back() {
+    fn travel(&mut self, forward: bool) {
+        self.choice = None;
+        let here = (self.cursor, self.top);
+        let destination = if forward {
+            self.future.pop().inspect(|_| self.history.push_back(here))
+        } else {
+            self.history.pop_back().inspect(|_| self.future.push(here))
+        };
+        if let Some((p, top)) = destination {
             self.cursor = self.clamp(p);
             self.top = self.clamp(top).line();
             self.goal = self.cursor.col;
@@ -275,6 +303,7 @@ impl<'a> Pager<'a> {
         }
     }
     fn resize(&mut self, cfg: Config) {
+        self.toc = None;
         self.previous.clear();
         self.cfg = cfg;
         self.cache.clear();
@@ -287,77 +316,85 @@ impl<'a> Pager<'a> {
         self.cursor = self.clamp(self.cursor);
         self.top = self.advance(self.cursor, false, cfg.height / 3);
     }
-    fn key(&mut self, k: KeyEvent) -> bool {
-        let ctrl = k.modifiers.contains(Mods::CONTROL);
-        let key = match (k.code, ctrl) {
-            (Key::Char('c'), true) | (Key::Char('q'), false) => return false,
-            (Key::Char('o' | 'h'), true) => Key::Backspace,
-            (Key::Char('f'), true) => Key::PageDown,
-            (Key::Char('b'), true) => Key::PageUp,
-            (Key::Char('n'), true) => Key::Down,
-            (Key::Char('p'), true) => Key::Up,
-            (Key::Char('g'), false) if self.pending_g => Key::Home,
-            (key, _) => key,
-        };
-        self.pending_g = key == Key::Char('g');
+    fn action(&mut self, action: Action) -> bool {
+        use Action::*;
         self.message.clear();
         self.drag = None;
-        if !matches!(key, Key::Tab | Key::Enter) {
+        if !matches!(action, Tab | CycleLink | Enter) {
             self.choice = None;
         }
+        if action == Quit {
+            return false;
+        }
+        if let Some(index) = self.toc {
+            self.toc_action(action, index);
+            return true;
+        }
         let p = self.cursor;
-        match key {
-            Key::Tab | Key::Enter if self.anchor.is_none() => self.link(key == Key::Tab),
-            Key::Backspace if self.anchor.is_none() => self.back(),
-            Key::Esc => self.anchor = None,
-            Key::Char(c @ ('v' | 'V')) => {
-                let linewise = c == 'V';
+        match action {
+            Close => return false,
+            Contents => {
+                self.toggle_toc();
+                return true;
+            }
+            Tab if self.anchor.is_none() && !self.future.is_empty() => self.travel(true),
+            Tab | CycleLink | Enter if self.anchor.is_none() => self.link(action != Enter),
+            Back if self.anchor.is_none() => self.travel(false),
+            Cancel => self.anchor = None,
+            Select { linewise } => {
                 self.anchor = match self.anchor {
                     Some((_, old)) if old == linewise => None,
                     Some((a, _)) => Some((a, linewise)),
                     None => Some((p, linewise)),
                 };
             }
-            Key::Char('o') => {
+            Swap => {
                 if let Some((a, linewise)) = self.anchor {
                     self.anchor = Some((p, linewise));
                     self.cursor = a;
                     self.goal = a.col;
                 }
             }
-            Key::Up | Key::Char('k') => self.step(false),
-            Key::Down | Key::Char('j') => self.step(true),
-            Key::PageDown | Key::PageUp | Key::Char(' ') => {
-                let q = self.advance(
-                    p,
-                    key != Key::PageUp,
-                    self.cfg.height.saturating_sub(1).max(1),
-                );
+            Up | Down => self.step(action == Down),
+            Page { down, .. } => {
+                let count = action.distance(self.cfg.height).unwrap().unsigned_abs();
+                let q = self.advance(p, down, count);
+                self.top = self.advance(self.top, down, count);
+                if down {
+                    let span = self.cfg.height - 1;
+                    let bottom = self.advance(self.top, true, span);
+                    if self.next(bottom, true).is_none() {
+                        self.top = self.advance(bottom, false, span);
+                    }
+                }
                 self.move_to(q);
             }
-            Key::Char(c @ ('d' | 'u')) if ctrl => {
-                let q = self.advance(p, c == 'd', (self.cfg.height / 2).max(1));
-                self.move_to(q);
-            }
-            Key::Left | Key::Right | Key::Char('h' | 'l' | '0' | '$') => {
+            NextWord | PreviousWord => self.word(action == NextWord),
+            Left | Right | LineStart | LineEnd => {
                 let line = self.row(p);
-                self.goal = match key {
-                    Key::Left | Key::Char('h') => line.snap(p.col.saturating_sub(1)),
-                    Key::Right | Key::Char('l') => line.next_col(p.col),
-                    Key::Char('0') => 0,
+                self.goal = match action {
+                    Left => line.snap(p.col.saturating_sub(1)),
+                    Right => line.next_col(p.col),
+                    LineStart => 0,
                     _ => line.snap(usize::MAX),
                 };
                 self.cursor.col = self.goal;
             }
-            Key::End | Key::Char('G') => {
+            Last => {
                 let block = self.s.doc.len().saturating_sub(1);
                 let row = self.rows(block).len() - 1;
-                self.move_to(Point { block, row, col: 0 });
+                let target = self.clamp(Point {
+                    block,
+                    row,
+                    col: self.goal,
+                });
+                self.remember(target);
+                self.cursor = target;
             }
-            Key::Home => self.jump(0),
-            Key::Char('[' | ']') => {
+            First => self.jump_to(0),
+            PreviousHeading | NextHeading => {
                 let heads = &self.s.doc.headings;
-                let pos = if key == Key::Char(']') {
+                let pos = if action == NextHeading {
                     Some(heads.partition_point(|h| h.0 <= p.block))
                 } else {
                     heads
@@ -365,7 +402,7 @@ impl<'a> Pager<'a> {
                         .checked_sub(1)
                 };
                 if let Some((i, _, _)) = pos.and_then(|n| heads.get(n)) {
-                    self.jump(*i)
+                    self.jump_to(*i)
                 }
             }
             _ => {}
@@ -373,6 +410,35 @@ impl<'a> Pager<'a> {
         self.follow();
         true
     }
+
+    fn word(&mut self, forward: bool) {
+        let origin = self.cursor;
+        let mut p = origin;
+        loop {
+            let col = {
+                let rows = self.rows(p.block);
+                let mut words = rows[p.row].word_starts(p.row.checked_sub(1).map(|i| &rows[i]));
+                if forward {
+                    words.find(|&x| p.line() != origin.line() || x > p.col)
+                } else {
+                    words.take_while(|&x| x < p.col).last()
+                }
+            };
+            if let Some(col) = col {
+                self.cursor = Point { col, ..p };
+                self.goal = col;
+                return;
+            }
+            let Some(next) = self.next(p, forward) else {
+                return;
+            };
+            p = next;
+            if !forward {
+                p.col = usize::MAX;
+            }
+        }
+    }
+
     fn scroll(&mut self, down: bool, steps: usize) {
         for _ in 0..steps {
             if down {
@@ -400,6 +466,9 @@ impl<'a> Pager<'a> {
         self.message.clear();
         self.pending_g = false;
         self.choice = None;
+        if let Some(index) = self.toc {
+            return self.toc_mouse(event, index);
+        }
         let (x, y) = (event.column as usize, event.row as usize);
         use MouseButton::{Left, Right};
         match event.kind {
@@ -445,7 +514,7 @@ impl<'a> Pager<'a> {
             Mouse::Down(Right) => {
                 self.drag = None;
                 if self.anchor.take().is_none() {
-                    self.back()
+                    self.travel(false)
                 }
                 self.follow();
             }
@@ -455,8 +524,13 @@ impl<'a> Pager<'a> {
 
     fn draw(&mut self) -> io::Result<()> {
         let id = self.sync();
-        let sel = self.selection();
-        let positions = self.page();
+        let side = self.sidebar_width();
+        let sel = if side == 0 { self.selection() } else { None };
+        let positions = if side == self.cfg.width {
+            vec![]
+        } else {
+            self.page()
+        };
         let mut out = String::from("\x1b[?25l");
         let mut graphics = String::new();
         let mut shown = HashMap::new();
@@ -465,6 +539,7 @@ impl<'a> Pager<'a> {
         let mut frame = Vec::with_capacity(cfg.height);
         for y in 0..cfg.height {
             let mut text = String::new();
+            self.draw_heading(y, side, &mut text);
             if let Some(&p) = positions.get(y) {
                 let line = self.row(p);
                 if let Some(g) = &line.graphic {
@@ -481,7 +556,7 @@ impl<'a> Pager<'a> {
                             n
                         });
                         shown.insert(start, id);
-                        write!(graphics, "\x1b[{};{}H", y + 1, g.indent + 1).unwrap();
+                        write!(graphics, "\x1b[{};{}H", y + 1, side + g.indent + 1).unwrap();
                         g.image.draw(
                             &mut graphics,
                             id,
@@ -517,7 +592,7 @@ impl<'a> Pager<'a> {
                 .unwrap_or_default()
                 .to_string_lossy();
             format!(
-                "{} / {}   {}   q quit",
+                "{} / {}   {}   t TOC  O HTML  q quit",
                 (self.cursor.block + 1).min(self.s.doc.len()),
                 self.s.doc.len(),
                 name
@@ -525,7 +600,16 @@ impl<'a> Pager<'a> {
         } else {
             self.message.clone()
         };
-        let status = layout::clean(&format!(" {mode}  {id}   {info}")).replace('\n', " ");
+        let status = if let Some(n) = self.toc {
+            format!(
+                " TOC  {}/{}  j/k  Enter jump  t close  O HTML  {}",
+                n + 1,
+                self.s.doc.headings.len(),
+                self.message
+            )
+        } else {
+            layout::clean(&format!(" {mode}  {id}   {info}")).replace('\n', " ")
+        };
         write!(
             out,
             "\x1b[{};1H\x1b[7m\x1b[2K{}\x1b[0m",
@@ -533,7 +617,9 @@ impl<'a> Pager<'a> {
             layout::truncate(&status, cfg.width)
         )
         .unwrap();
-        if let Some(y) = positions.iter().position(|p| *p == self.cursor.line()) {
+        if side == 0
+            && let Some(y) = positions.iter().position(|p| *p == self.cursor.line())
+        {
             write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, self.cursor.col + 1).unwrap();
         }
         io::stdout().lock().write_all(out.as_bytes())?;
@@ -546,7 +632,8 @@ impl<'a> Pager<'a> {
         }
     }
 }
-pub fn run(s: &Session, cfg: Config, mouse: bool) -> io::Result<()> {
+pub fn run(s: &Session, cfg: Config, mouse: bool, html_images: bool) -> io::Result<()> {
+    let mut browser = None;
     let _screen = Screen::enter(mouse)?;
     let mut pager = Pager::new(s, cfg);
     pager.draw()?;
@@ -556,7 +643,25 @@ pub fn run(s: &Session, cfg: Config, mouse: bool) -> io::Result<()> {
         }
         match event::read()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
-                if !pager.key(k) {
+                let action = keys::decode(k, &mut pager.pending_g);
+                if action == Action::Browser {
+                    let block = if pager.toc.is_some() {
+                        pager.preview_start().block
+                    } else {
+                        pager.cursor.block
+                    };
+                    let result = (|| -> anyhow::Result<()> {
+                        if browser.is_none() {
+                            browser = Some(web::Companion::start(s, html_images)?);
+                        }
+                        browser.as_ref().unwrap().open(block)?;
+                        Ok(())
+                    })();
+                    pager.message = match result {
+                        Ok(()) => format!("Opening HTML at block {}", block + 1),
+                        Err(e) => format!("HTML: {e}"),
+                    };
+                } else if !pager.action(action) {
                     break;
                 }
             }
@@ -579,6 +684,7 @@ mod tests {
     use super::*;
     use crate::document::Index;
     use MouseButton::{Left, Right};
+    use crossterm::event::{KeyCode as Key, KeyEvent, KeyModifiers as Mods};
 
     fn reader(s: &str) -> Session {
         Session::new(
@@ -596,7 +702,14 @@ mod tests {
         cell: (10, 20),
     };
     fn key(p: &mut Pager<'_>, code: Key) {
-        p.key(KeyEvent::new(code, Mods::empty()));
+        send(p, KeyEvent::new(code, Mods::empty()));
+    }
+    fn ctrl(p: &mut Pager<'_>, c: char) {
+        send(p, KeyEvent::new(Key::Char(c), Mods::CONTROL));
+    }
+    fn send(p: &mut Pager<'_>, event: KeyEvent) {
+        let action = keys::decode(event, &mut p.pending_g);
+        p.action(action);
         p.sync();
     }
     fn keys(p: &mut Pager<'_>, sequence: &str) {
@@ -618,6 +731,96 @@ mod tests {
             .map(|i| format!("**行** {i}"))
             .collect::<Vec<_>>()
             .join("\n\n")
+    }
+
+    #[test]
+    fn words_across_runs_lines_and_blocks() {
+        let s = reader("one **two**_three, 👩‍💻中文\n\nlast");
+        let mut p = Pager::new(&s, CFG);
+        keys(&mut p, "vw");
+        assert_eq!(s.read(None, false).unwrap()["text"], "one t");
+        key(&mut p, Key::Esc);
+        for x in [13, 15, 17, 19] {
+            keys(&mut p, "w");
+            assert_eq!(p.cursor.col, x);
+        }
+        keys(&mut p, "w");
+        assert_eq!(p.cursor.block, 1);
+        keys(&mut p, "b");
+        assert_eq!((p.cursor.block, p.cursor.col), (0, 19));
+
+        let s = reader("abcdefghij tail");
+        let mut p = Pager::new(&s, Config { width: 5, ..CFG });
+        keys(&mut p, "w");
+        assert_eq!((p.cursor.row, p.cursor.col), (2, 1));
+        keys(&mut p, "b");
+        assert_eq!(p.cursor, Point::default());
+    }
+
+    #[test]
+    fn half_pages_move_view_and_extend_selection() {
+        let s = reader(&long());
+        let mut p = Pager::new(&s, CFG);
+        keys(&mut p, "jV");
+        ctrl(&mut p, 'd');
+        assert_eq!((p.top.block, p.top.row), (2, 1));
+        assert_eq!((p.cursor.block, p.cursor.row), (3, 0));
+        assert!(
+            s.read(None, false).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .contains("行 3")
+        );
+        ctrl(&mut p, 'u');
+        assert_eq!(p.top, Point::default());
+        assert_eq!(p.cursor.row, 1);
+        key(&mut p, Key::Esc);
+        keys(&mut p, "G");
+        let bottom = p.top;
+        ctrl(&mut p, 'd');
+        assert_eq!(p.top, bottom);
+    }
+
+    #[test]
+    fn toc_preview_and_jump_history() {
+        let s = reader("# One\n\nhello\n\n## Two\n\nworld\n\n# Three");
+        let mut p = Pager::new(&s, CFG);
+        keys(&mut p, "jjvtj");
+        let id = p.sync();
+        assert_eq!(p.toc, Some(1));
+        assert_eq!(p.preview_start().block, 2);
+        assert_eq!(p.cursor.block, 1);
+        assert_eq!(s.read(None, false).unwrap()["text"], "h");
+        key(&mut p, Key::Esc);
+        assert!(p.toc.is_none());
+        assert_eq!(s.read(None, false).unwrap()["text"], "h");
+        assert_eq!(id, s.sid);
+        key(&mut p, Key::Esc);
+        keys(&mut p, "tj");
+        key(&mut p, Key::Enter);
+        assert_eq!(p.cursor.block, 2);
+        keys(&mut p, "]");
+        ctrl(&mut p, 'o');
+        assert_eq!(p.cursor.block, 2);
+        ctrl(&mut p, 'o');
+        assert_eq!(p.cursor.block, 1);
+        key(&mut p, Key::Tab);
+        assert_eq!(p.cursor.block, 2);
+        ctrl(&mut p, 'i');
+        assert_eq!(p.cursor.block, 4);
+        ctrl(&mut p, 'o');
+        keys(&mut p, "gg");
+        assert!(p.future.is_empty());
+        keys(&mut p, "t");
+        mouse(&mut p, Mouse::Down(Left), 1, 2);
+        assert_eq!(p.cursor.block, 4);
+        assert!(p.toc.is_none());
+        keys(&mut p, "t");
+        p.resize(Config { width: 20, ..CFG });
+        keys(&mut p, "t");
+        assert_eq!(p.sidebar_width(), 20);
+        keys(&mut p, "t");
+        assert_eq!(p.cursor.block, 4);
     }
 
     #[test]
