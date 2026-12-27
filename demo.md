@@ -42,7 +42,7 @@ mdr --selection
 echo '$x_i^2$' | mdr -
 ```
 
-[CommonMark](https://spec.commonmark.org/) · [Kitty 图片协议](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+[CommonMark 语法规范](https://spec.commonmark.org/) · [Kitty 图片协议](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
 
 ## Mermaid 流程图
 

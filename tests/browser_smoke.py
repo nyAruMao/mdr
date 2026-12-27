@@ -80,7 +80,26 @@ def check_terminal_launch(browser):
         frame(b"tO")
         assert url(1) == first.split("?")[0] + "?block=1"
         assert len(json.loads(subprocess.check_output([BIN, "--sessions"]))) == 2
-        page.close()
+    # Exercise real mouse and keyboard input without contacting external sites.
+    sample = (ROOT / "demo.md").read_text().splitlines()
+    doc.write_text("See " + next(line for line in sample if line.startswith("[CommonMark"))
+                   + "\n\n[local](file:///tmp/unavailable)")
+    mouse = terminal_smoke.mouse
+    with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), terminal_smoke.reader(doc) as frame:
+        frame(b"\r")  # Enter on "See" must not launch the first external link.
+        frame(mouse(0, 5, 1) + mouse(32, 14, 1) + mouse(0, 14, 1, True))
+        assert read_selection()["text"] == "CommonMark"
+        frame(b"\033")
+        frame(mouse(0, 6, 1) + mouse(0, 6, 1, True))
+        assert url(2) == "https://spec.commonmark.org/"
+        frame(b"\r")
+        assert url(3) == "https://spec.commonmark.org/"
+        frame(b"\t\t\r")
+        assert url(4) == "https://sw.kovidgoyal.net/kitty/graphics-protocol/"
+        frame(mouse(0, 1, 3) + mouse(0, 1, 3, True))
+        frame(b"\r")
+    page.close()
+    assert len(opened.read_text().splitlines()) == 5
     assert not json.loads(subprocess.check_output([BIN, "--sessions"]))
 
 

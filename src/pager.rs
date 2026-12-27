@@ -240,6 +240,13 @@ impl<'a> Pager<'a> {
             .unwrap_or_else(|| self.s.sid.clone())
     }
     fn visit(&mut self, href: &str) {
+        if web::external(href) {
+            self.message = match web::open_browser(href) {
+                Ok(()) => format!("Opening {href}"),
+                Err(e) => format!("Cannot open link: {e}"),
+            };
+            return;
+        }
         let Some(target) = self.s.doc.resolve(href) else {
             self.message = format!("Missing target {href}");
             return;
@@ -280,7 +287,7 @@ impl<'a> Pager<'a> {
             }
         }
         if links.is_empty() {
-            self.message = "No internal link in this block".into();
+            self.message = "No supported link in this block".into();
             return;
         }
         if cycle {
@@ -288,18 +295,20 @@ impl<'a> Pager<'a> {
             self.choice = Some(n);
             self.message = format!("{}/{} {}  Enter follow", n + 1, links.len(), links[n]);
         } else {
+            // Only launch an external application for an explicit target.
+            // Keep the current-line and block shortcuts for local jumps.
             let href = self
                 .choice
                 .take()
-                .map(|n| links[n].clone())
-                .or_else(|| {
-                    self.row(cursor)
-                        .link(cursor.col)
-                        .filter(|s| s.starts_with('#'))
-                })
-                .or_else(|| self.row(cursor).targets().next())
-                .unwrap_or_else(|| links[0].clone());
-            self.visit(&href);
+                .and_then(|n| links.get(n).cloned())
+                .or_else(|| self.row(cursor).link(cursor.col))
+                .or_else(|| self.row(cursor).targets().find(|s| s.starts_with('#')))
+                .or_else(|| links.into_iter().find(|s| s.starts_with('#')));
+            if let Some(href) = href {
+                self.visit(&href);
+            } else {
+                self.message = "Tab select link, Enter open".into();
+            }
         }
     }
     fn resize(&mut self, cfg: Config) {
@@ -498,7 +507,7 @@ impl<'a> Pager<'a> {
                     self.anchor = Some((start, false));
                 } else if up
                     && let Some(href) = self.row(p).link(x)
-                    && href.starts_with('#')
+                    && (href.starts_with('#') || web::external(&href))
                 {
                     self.visit(&href);
                 }

@@ -351,7 +351,7 @@ fn start(state: Arc<Session>, images: bool) -> Result<(String, impl FnOnce() + S
     }))
 }
 
-fn open_browser(url: &str) -> std::io::Result<()> {
+pub(crate) fn open_browser(url: &str) -> std::io::Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {

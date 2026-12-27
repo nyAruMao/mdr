@@ -154,7 +154,7 @@ impl Row {
         self.runs
             .iter()
             .filter_map(|r| r.style.link.clone())
-            .filter(|s| s.starts_with('#'))
+            .filter(|s| s.starts_with('#') || external(s))
     }
     pub fn draw(&self, out: &mut String, style: bool, highlight: Option<(usize, usize)>) {
         let mut active = 0;
