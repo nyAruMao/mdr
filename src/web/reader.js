@@ -31,7 +31,13 @@ function setCurrent(i, reveal = false) {
   blocks[current]?.classList.remove("active");
   current = i;
   blocks[i].classList.add("active");
-  if (reveal) blocks[i].scrollIntoView({block: "center"});
+  if (reveal) {
+    // Center short passages, but show the beginning of a tall code block,
+    // list or table instead of dropping the reader halfway through it.
+    const tall = blocks[i].getBoundingClientRect().height > innerHeight - 110;
+    blocks[i].scrollIntoView({block: tall ? "start" : "center"});
+  }
+  progress();
 }
 
 // Binary search the ordered placeholders without measuring the entire document.
@@ -51,9 +57,13 @@ function visibleBlock() {
   return chunk?.children[firstWhere(chunk.children, above)];
 }
 
-function syncViewport() {
+function currentVisible() {
   const rect = blocks[current]?.getBoundingClientRect();
-  if (rect && rect.bottom > 60 && rect.top < innerHeight - 50) return;
+  return rect && rect.bottom > 60 && rect.top < innerHeight - 50;
+}
+
+function syncViewport() {
+  if (currentVisible()) return;
   const block = visibleBlock();
   if (block) {
     caret = null;
@@ -253,13 +263,13 @@ function reset() {
   updateTools();
 }
 
-let navigation = 0;
+let navigation = 0, generation = 0, keyQueue = Promise.resolve();
 async function jump(i, remember = false) {
   const token = ++navigation;
   if (!blocks[i] && !await ensure(i)) return;
   if (token !== navigation) return;
   if (remember && i !== current) {
-    const from = blocks[current] ?? visibleBlock();
+    const from = currentVisible() ? blocks[current] : visibleBlock();
     history.replaceState({block: from ? +from.dataset.id : current, offset: from?.getBoundingClientRect().top}, "");
     const hash = names.get(i);
     history.pushState({block: i}, "", hash ? "#" + encodeURIComponent(hash) : location.pathname);
@@ -267,6 +277,7 @@ async function jump(i, remember = false) {
   reset();
   caret = null;
   setCurrent(i, true);
+  return true;
 }
 
 for (const button of $("#outline").children) {
@@ -299,19 +310,21 @@ async function restoreLocation(state) {
     try { id = anchors.get(decodeURIComponent(location.hash.slice(1))); }
     catch { return; }
   }
-  if (id === undefined || !await ensure(id)) return;
-  await jump(id);
+  if (id === undefined || !await jump(id)) return;
   if (state?.offset != null && blocks[id]) {
     scrollBy(0, blocks[id].getBoundingClientRect().top - state.offset);
   }
 }
-addEventListener("popstate", event => restoreLocation(event.state));
+addEventListener("popstate", event => {
+  cancelMotions();
+  keyQueue = restoreLocation(event.state);
+});
 
 let activeHeading;
 function progress() {
   const length = document.documentElement.scrollHeight - innerHeight;
   $("#progress").value = length ? scrollY / length : 1;
-  const block = visibleBlock();
+  const block = currentVisible() ? blocks[current] : visibleBlock();
   if (!block) return;
   const i = firstWhere(headings, h => h.i > +block.dataset.id);
   const active = headings[Math.max(0, i - 1)];
@@ -319,6 +332,15 @@ function progress() {
     activeHeading?.button.classList.remove("current");
     active?.button.classList.add("current");
     activeHeading = active;
+    // Scroll just the outline. scrollIntoView would also move the article.
+    const nav = $("nav");
+    if (active && nav.clientHeight) {
+      const item = active.button.getBoundingClientRect();
+      const box = nav.getBoundingClientRect();
+      if (item.top < box.top || item.bottom > box.bottom) {
+        nav.scrollTop += item.top - box.top - (box.height - item.height) / 2;
+      }
+    }
   }
 }
 
@@ -339,15 +361,14 @@ chunks.forEach((chunk, index) => {
   observer.observe(chunk);
 });
 addEventListener("scroll", progress, {passive: true});
-addEventListener("resize", progress);
+addEventListener("resize", () => {
+  // The outline may just have changed from hidden to visible.
+  activeHeading?.button.classList.remove("current");
+  activeHeading = null;
+  progress();
+});
 progress();
 setCurrent(0);
-const initialBlock = new URLSearchParams(location.search).get("block");
-if (location.hash || history.state) restoreLocation(history.state);
-else if (initialBlock !== null && /^\d+$/.test(initialBlock) && +initialBlock < totalBlocks) {
-  history.replaceState({block: +initialBlock}, "", location.pathname);
-  restoreLocation(history.state);
-}
 
 function inReader() {
   return selection.rangeCount && !selection.isCollapsed &&
@@ -366,7 +387,10 @@ document.addEventListener("selectionchange", () => {
   if (!mode && !inReader()) prune();
 });
 article.addEventListener("pointerdown", () => {
-  if (virtual) markRange(false);
+  if (virtual) {
+    markRange(false);
+    updateTools();
+  }
   mode = "";
   caret = null;
   CSS.highlights?.delete("caret");
@@ -400,6 +424,26 @@ function moved(point, direction, unit) {
   selection.modify("move", direction, unit);
   if (!selection.rangeCount || !blockOf(selection.focusNode)) return point;
   return selection.getRangeAt(0).cloneRange();
+}
+
+// DOM carets can sit *after* the last character. A visual cursor needs a
+// character to include, not the invisible gap between two Markdown blocks.
+function characterPoint(point, forward = false) {
+  const after = moved(point, "forward", "character");
+  const block = blockOf(point.startContainer);
+  const probe = point.cloneRange();
+  probe.setEnd(after.startContainer, after.startOffset);
+  if (!probe.collapsed && blockOf(after.startContainer) === block && probe.toString() !== "\n") {
+    return point;
+  }
+  if (forward && !probe.collapsed) {
+    // Skip separator-only blocks without walking all their whitespace.
+    let next = blockOf(after.startContainer);
+    while (next && !next.textContent.trim()) next = blocks[+next.dataset.id + 1];
+    if (next) return next === blockOf(after.startContainer) ? after : startOf(next);
+  }
+  const before = moved(point, "backward", "character");
+  return blockOf(before.startContainer) === block ? before : point;
 }
 
 function paint() {
@@ -444,10 +488,12 @@ function visual(key) {
     anchor = current;
   } else {
     head = caret && blockOf(caret.startContainer) === blocks[current] ? caret : startOf(blocks[current]);
-    anchor = head.cloneRange();
     if (!blocks[current].textContent.trim() || blocks[current].querySelector(".math-block, .diagram img:not([hidden])")) {
       mode = "V";
       anchor = current;
+    } else {
+      head = caret = characterPoint(head);
+      anchor = head.cloneRange();
     }
   }
   paint();
@@ -480,6 +526,7 @@ function selectedRange() {
     left.setEndAfter(first);
     right.setStartBefore(last);
     data.edges = [extractText(left), extractText(right)];
+    if (data.last === data.first + 1 && !data.edges[0] && !data.edges[1]) return null;
     return data;
   }
   data.text = extractText(range);
@@ -570,6 +617,16 @@ identifier.onclick = async () => {
 $("#tools").onmousedown = event => event.preventDefault();
 $("#cancel").onclick = reset;
 
+// A jump can fetch a missing chunk. Apply subsequent motions to the loaded
+// destination, including rapid ggVG and repeated j at a chunk boundary.
+function cancelMotions() {
+  generation++;
+  navigation++;
+  pendingG = false;
+  keyQueue = Promise.resolve();
+}
+document.addEventListener("pointerdown", cancelMotions, true);
+
 document.addEventListener("keydown", async event => {
   if (virtual && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c") {
     event.preventDefault();
@@ -584,34 +641,49 @@ document.addEventListener("keydown", async event => {
     } catch { message("无法复制选区"); }
     return;
   }
-  if (!totalBlocks || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (!totalBlocks || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
   const key = ({ArrowLeft: "h", ArrowRight: "l", ArrowDown: "j", ArrowUp: "k"})[event.key] || event.key;
+  if (key === "Escape") {
+    cancelMotions();
+    reset();
+    return;
+  }
+  if (!["h", "j", "k", "l", "v", "V", "g", "G", "[", "]", "o", "0", "$", "Backspace"].includes(key)) {
+    if (!event.repeat && key !== "Shift") pendingG = false;
+    return;
+  }
+  event.preventDefault();
+  const epoch = generation;
+  keyQueue = keyQueue.then(() => {
+    if (epoch === generation) return motion(key, event.repeat, epoch);
+  }).catch(error => {
+    console.error(error);
+    message("移动失败，请重试");
+  });
+});
+
+async function motion(key, repeat, epoch) {
   if (!mode && ["j", "k", "h", "l", "v", "V", "[", "]", "g", "G"].includes(key)) syncViewport();
   const goStart = key === "g" && pendingG;
   pendingG = key === "g" && !goStart;
   if (!mode && key === "Backspace" && (history.state || location.pathname.includes("/doc/"))) {
-    event.preventDefault();
     history.back();
     return;
   }
   if (mode !== "v" && (goStart || key === "G")) {
-    event.preventDefault();
     const id = goStart ? 0 : totalBlocks - 1;
-    if (mode !== "V") return jump(id);
-    if (await ensure(id) && mode === "V") { setCurrent(id); paint(); }
+    if (mode !== "V") return jump(id, true);
+    if (await ensure(id) && epoch === generation && mode === "V") { setCurrent(id); paint(); }
     return;
   }
-  if (!blocks[current] && key !== "Escape") return;
-  if (key === "Escape") {
-    reset();
-  } else if (key === "v" || key === "V") {
-    event.preventDefault();
-    if (!event.repeat) visual(key);
+  if (!blocks[current]) return;
+  if (key === "v" || key === "V") {
+    if (!repeat) visual(key);
   } else if (mode && key === "o") {
     if (mode === "V") {
       const previous = anchor;
       if (!blocks[previous] && !await ensure(previous)) return;
-      if (mode !== "V") return;
+      if (epoch !== generation || mode !== "V") return;
       anchor = current;
       setCurrent(previous);
     } else {
@@ -622,12 +694,12 @@ document.addEventListener("keydown", async event => {
     paint();
   } else if ((!mode && ["h", "l", "0", "$"].includes(key)) ||
              (mode === "v" && ["h", "j", "k", "l", "0", "$"].includes(key))) {
-    event.preventDefault();
     if (!mode) head = caret ?? startOf(blocks[current]);
     const direction = ["h", "k", "0"].includes(key) ? "backward" : "forward";
     const unit = "jk".includes(key) ? "line" : "0$".includes(key) ? "lineboundary" : "character";
     head = moved(head, direction, unit);
     if (key === "$") head = moved(head, "backward", "character");
+    head = characterPoint(head, key === "l");
     caret = head;
     const target = blockOf(head.startContainer);
     if (target) setCurrent(+target.dataset.id);
@@ -640,14 +712,21 @@ document.addEventListener("keydown", async event => {
       select(head.cloneRange());
     }
   } else if (key === "j" || key === "k") {
-    event.preventDefault();
     const next = current + (key === "j" ? 1 : -1);
     if (mode === "V") {
       if (!blocks[next] && !await ensure(next)) return;
-      if (mode === "V") { setCurrent(next); paint(); }
-    } else jump(next);
+      if (epoch === generation && mode === "V") { setCurrent(next); paint(); }
+    } else return jump(next);
   } else if (!mode && (key === "]" || key === "[")) {
     const target = key === "]" ? headings.find(h => h.i > current) : headings.findLast(h => h.i < current);
-    if (target) jump(target.i, true);
+    if (target) return jump(target.i, true);
   }
-});
+}
+
+// Initial navigation may synchronously reset a selection in the first chunk.
+const initialBlock = new URLSearchParams(location.search).get("block");
+if (location.hash || history.state) keyQueue = restoreLocation(history.state);
+else if (initialBlock !== null && /^\d+$/.test(initialBlock) && +initialBlock < totalBlocks) {
+  history.replaceState({block: +initialBlock}, "", location.pathname);
+  keyQueue = restoreLocation(history.state);
+}

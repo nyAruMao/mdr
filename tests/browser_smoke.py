@@ -326,6 +326,28 @@ def check_reader(browser):
             keys("Escape")
             wait(None)
             assert page.locator(".block").count() <= 128
+            # Motion keys typed during a cold jump must apply to its destination.
+            page.evaluate("""() => {
+                const original = window.fetch;
+                window.fetch = async (path, options) => {
+                    if (path.startsWith("chunk/")) await new Promise(r => setTimeout(r, 100));
+                    return original(path, options);
+                };
+            }""")
+            keys("g", "g", "V", "G")
+            item = wait("para-1023")
+            assert (item["first_block"], item["last_block"]) == (0, 1023), item
+            keys("o", "j")
+            page.wait_for_function('() => document.querySelector(".active")?.dataset.id === "1"')
+            page.wait_for_function('id => document.querySelector("#identifier").textContent !== id', arg=item["selection_id"])
+            assert wait("Go to end")["first_block"] == 1
+            keys("Escape")
+            wait(None)
+            page.locator('.block[data-id="1023"]').wait_for(state="detached")
+            keys("G", "v")
+            assert wait("p")["first_block"] == 1023
+            keys("Escape")
+            wait(None)
             assert not errors, errors
             page.close()
         table = long_doc.with_name("table.md")
@@ -339,7 +361,7 @@ def check_reader(browser):
             assert page.locator("td.align-right").inner_text() == "326"
             assert page.locator("td math").count() == 1
             assert page.evaluate("document.body.scrollWidth <= innerWidth")
-            assert page.locator(".block").evaluate("el => el.scrollWidth > el.clientWidth")
+            assert page.locator(".table-scroll").evaluate("el => el.scrollWidth > el.clientWidth")
             assert page.locator("td.align-right").evaluate("""el => {
                 const r = new Range();
                 r.selectNodeContents(el);
@@ -362,6 +384,43 @@ def check_reader(browser):
             assert body.evaluate("el => el.scrollWidth > el.clientWidth")
             body.evaluate("el => getSelection().selectAllChildren(el)")
             assert wait("hello")["text"] == source
+            page.close()
+        layout = long_doc.with_name("layout.md")
+        layout.write_text("# Start\n\n~~~sh\n" + "echo hello\n" * 80 +
+                          "~~~\n\n---\n\n行内 $" + "a+" * 80 + "b$ 公式\n\n" +
+                          "\n\n".join(f"## Heading {i}" for i in range(90)) +
+                          "\n\nlast👩‍💻")
+        with reader(layout) as (layout_url, sid):
+            page = browser.new_page(viewport={"width": 360, "height": 600})
+            page.set_default_timeout(4000)
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.goto(layout_url)
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+            assert page.locator(".math-inline").evaluate("el => el.scrollWidth > el.clientWidth")
+            keys("j")
+            page.locator('.block.active pre').wait_for()
+            assert 60 <= page.locator("pre").bounding_box()["y"] < 300
+            keys("j", "V")
+            assert wait("---")["text"] == "---"
+            keys("Escape")
+            wait(None)
+            page.set_viewport_size({"width": 1100, "height": 740})
+            keys("G")
+            last = page.locator(".block.active p", has_text="last")
+            last.wait_for()
+            assert page.locator("#outline .current").inner_text() == "Heading 89"
+            assert page.locator("#outline .current").evaluate("""el => {
+                const box = el.closest("nav").getBoundingClientRect();
+                const row = el.getBoundingClientRect();
+                return row.top >= box.top - 1 && row.bottom <= box.bottom + 1;
+            }""")
+            # A click in empty space at paragraph end should select a real grapheme.
+            last.click(position={"x": 410, "y": 10})
+            keys("v")
+            assert wait("👩‍💻")["text"] == "👩‍💻"
+            keys("Escape", "Backspace")
+            page.locator(".block.active hr").wait_for()
+            assert not errors, errors
             page.close()
         charts = long_doc.with_name("charts.md")
         charts.write_text("intro\n\n" * 130 + """```mermaid

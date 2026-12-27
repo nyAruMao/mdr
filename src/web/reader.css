@@ -34,7 +34,7 @@ progress { position: absolute; bottom: -1px; left: 0; height: 2px; width: 100%;
 progress::-webkit-progress-bar { background: transparent }
 progress::-webkit-progress-value { background: var(--accent) }
 main { display: grid; grid-template-columns: 200px minmax(0, 730px); justify-content: center;
-  gap: clamp(30px,5vw,92px); padding: calc(var(--bar) + 50px) 5vw 130px }
+  gap: clamp(30px,5vw,92px); padding: calc(var(--bar) + 50px) 5vw 0 }
 nav { position: sticky; top: calc(var(--bar) + 48px); align-self: start;
   max-height: calc(100vh - 180px); overflow: auto; font-size: 14px }
 nav h2 { font-size: 14px; margin: 0; font-weight: 650; letter-spacing: .06em }
@@ -44,9 +44,9 @@ nav h2 { padding: 6px 14px 15px }
 #outline .sub { padding-left: 26px }
 #outline button.current { color: var(--accent); background: var(--wash); font-weight: 600 }
 article { min-width: 0; outline: none; font: 18px/1.9 Georgia, "Noto Serif CJK SC", serif;
-  overflow-wrap: anywhere; padding-bottom: 12vh }
+  overflow-wrap: anywhere; padding-bottom: calc(12vh + 130px) }
 article > section { display: flow-root }
-.block { position: relative; margin: 1.15em 0; scroll-margin: 22vh 0 }
+.block { position: relative; margin: 1.15em 0; scroll-margin: max(22vh, 72px) 0 }
 .block:first-child, .block:first-child > :first-child { margin-top: 0 }
 .block.active::before { content: ""; position: absolute; left: -17px; top: .35em;
   height: 1.35em; width: 3px; border-radius: 2px; background: var(--accent) }
@@ -112,8 +112,9 @@ th { background: var(--detail); font: 600 .95em system-ui, sans-serif; padding-b
 td .math-inline, th .math-inline { white-space: nowrap }
 .align-center { text-align: center }
 .align-right { text-align: right }
-.block:has(table) { overflow-x: auto }
-.math-inline { margin-inline: .1em }
+.table-scroll { overflow-x: auto }
+.math-inline { display: inline-block; vertical-align: middle; margin-inline: .1em;
+  max-width: calc(100% - .2em); overflow-x: auto; line-height: normal }
 .math-block { display: block; padding: .7em 0; font-size: 1.25em; overflow-x: auto }
 math { font-family: "STIX Two Math", "Cambria Math", math }
 ::selection { background: var(--select); color: var(--ink) }
@@ -127,7 +128,7 @@ kbd { font-size: 12px; padding: 2px 6px; color: var(--ink) }
 @media (max-width: 850px) {
   main { display: block; margin: auto; max-width: 760px; padding: 96px 7vw 72px }
   nav, #hint span { display: none }
-  article { font-size: 17px }
+  article { font-size: 17px; padding-bottom: 12vh }
   header { gap: 4px }
   .filename { padding-left: 12px }
 }

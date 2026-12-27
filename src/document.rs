@@ -312,6 +312,7 @@ impl Index {
                 Event::Start(Tag::Image { dest_url, .. }) => {
                     write!(out, "![{}]({dest_url})", alt_text(&mut events)).unwrap()
                 }
+                Event::Rule => out.push_str("---\n"),
                 Event::SoftBreak => out.push(' '),
                 Event::End(TagEnd::TableCell) => out.push('\t'),
                 Event::End(TagEnd::TableRow | TagEnd::TableHead) => {

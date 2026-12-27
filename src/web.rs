@@ -136,8 +136,13 @@ fn fragment(state: &Session, images: bool, chunk: usize) -> String {
         }
         let mut body = String::new();
         html::push_html(&mut body, safe.into_iter());
-        if state.doc.blocks[i].0 == "table" {
-            body = body.replace(" style=\"text-align: ", " class=\"align-");
+        if body.contains("<table>") {
+            // Scroll the table itself so the active block indicator stays visible.
+            // Nested tables also need class-based alignment under the page CSP.
+            body = body
+                .replace("<table>", r#"<div class="table-scroll"><table>"#)
+                .replace("</table>", "</table></div>")
+                .replace(" style=\"text-align: ", " class=\"align-");
         }
         write!(
             out,
@@ -208,7 +213,7 @@ struct Update {
     selection: Option<BrowserRange>,
 }
 pub fn extract(doc: &Index, r: BrowserRange) -> Option<(String, usize, usize)> {
-    let (first, last) = (r.first, r.last);
+    let (mut first, mut last) = (r.first, r.last);
     if let Some(text) = r.text {
         return Some((text, first, last));
     }
@@ -216,7 +221,11 @@ pub fn extract(doc: &Index, r: BrowserRange) -> Option<(String, usize, usize)> {
     let mut a = first;
     let mut b = last + 1;
     if let Some([ref left, _]) = r.edges {
-        parts.push(left.clone());
+        if left.is_empty() {
+            first += 1;
+        } else {
+            parts.push(left.clone());
+        }
         a += 1;
         b -= 1;
     }
@@ -228,10 +237,15 @@ pub fn extract(doc: &Index, r: BrowserRange) -> Option<(String, usize, usize)> {
         }
     }
     if let Some([_, right]) = r.edges {
-        parts.push(right);
+        if right.is_empty() {
+            last = last.saturating_sub(1);
+        } else {
+            parts.push(right);
+        }
     }
     parts.retain(|s| !s.is_empty());
-    (!parts.is_empty()).then(|| (parts.join("\n\n"), first, last))
+    // An explicitly selected empty block still has a valid ID and source context.
+    (first <= last).then(|| (parts.join("\n\n"), first, last))
 }
 fn reply(req: Request, code: u16, mime: &str, body: String) {
     send(
@@ -540,6 +554,20 @@ mod tests {
             s.read(Some(&id), false).unwrap()["text"],
             "pha\n\nTwo\n\n$x^2$\n\n![pic](a.png)\n\nom"
         );
+    }
+    #[test]
+    fn empty_edges_do_not_extend_source_context() {
+        let s = sample("first\n\nmiddle\n\nlast");
+        let range = serde_json::from_value(json!({"first":0,"last":2,"edges":["",""]})).unwrap();
+        let id = s.update(Some(Span::Web(range)), Some(1)).unwrap();
+        let selected = s.read(Some(&id), true).unwrap();
+        assert_eq!(selected["text"], "middle");
+        assert_eq!(selected["markdown"], "middle");
+
+        let s = sample("~~~\n~~~");
+        let empty = serde_json::from_value(json!({"first":0, "last":0, "position":"V"})).unwrap();
+        let id = s.update(Some(Span::Web(empty)), Some(1)).unwrap();
+        assert_eq!(s.read(Some(&id), true).unwrap()["markdown"], "~~~\n~~~");
     }
     #[test]
     fn stale_message() {
