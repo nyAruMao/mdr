@@ -1,7 +1,6 @@
 //! Source offsets, structural parsing and selection identity shared by both views.
 use percent_encoding::percent_decode_str;
-use pulldown_cmark::{BrokenLink, TagEnd};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{BrokenLink, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -57,20 +56,32 @@ fn display_blocks(
     let mut masked = None;
     let mut next = 0;
     let mut depth = 0;
+    let mut candidates = Vec::new();
+    let mut protected = Vec::new();
     for (event, range) in Parser::new_ext(src, options).into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 depth += 1;
-                if depth != 1 || !matches!(tag, Tag::Paragraph | Tag::Heading { .. }) {
-                    continue;
+                match tag {
+                    Tag::CodeBlock(_) | Tag::HtmlBlock => protected.push(range),
+                    Tag::Paragraph | Tag::Heading { .. } if depth == 1 => {
+                        let text = &src[range.clone()];
+                        if text.contains("$$") || text.contains("\\[") {
+                            candidates.push(range);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Event::End(_) => {
-                depth -= 1;
-                continue;
-            }
-            _ => continue,
+            Event::Code(_) => protected.push(range),
+            Event::InlineHtml(s) if s.contains('\n') => protected.push(range),
+            Event::End(_) => depth -= 1,
+            _ => {}
         }
+    }
+    // A formula can include lines that Markdown sees as lists or underlines.
+    // Never pair it with delimiters inside code or HTML, even across blocks.
+    for range in candidates {
         let first = line_at(lines, range.start);
         let last = line_at(lines, range.end.saturating_sub(1));
         for i in first..=last {
@@ -89,8 +100,12 @@ fn display_blocks(
             } else {
                 continue;
             };
+            let boundary = protected.get(protected.partition_point(|r| r.end <= lines[i]));
             for j in i..lines.len() {
                 let stop = lines.get(j + 1).copied().unwrap_or(src.len());
+                if boundary.is_some_and(|r| r.start < stop) {
+                    break;
+                }
                 let row = if j == i {
                     &trimmed[2..]
                 } else {
@@ -331,20 +346,19 @@ impl Index {
             }
             _ => {}
         }
-        let (masked, math) = mask_math(&raw);
-        let lookup = |link: BrokenLink<'_>| {
-            self.references
-                .get(&link.reference.to_lowercase())
-                .map(|(url, title)| (url.clone().into(), title.clone().into()))
-        };
-        let stream = Parser::new_with_broken_link_callback(
-            &masked,
-            Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
-            Some(lookup),
-        );
+        let (masked, math) = self.mask_math(&raw);
+        let stream = self.parser(&masked);
         let mut out = Vec::new();
         let mut in_cell = false;
-        for event in stream {
+        for (mut event, _) in stream {
+            if let Event::Start(Tag::Link {
+                link_type: LinkType::Email,
+                dest_url,
+                ..
+            }) = &mut event
+            {
+                *dest_url = format!("mailto:{dest_url}").into();
+            }
             match &event {
                 Event::Start(Tag::TableCell) => in_cell = true,
                 Event::End(TagEnd::TableCell) => in_cell = false,
@@ -416,79 +430,111 @@ impl Index {
 // Preserve the original delimiters for selection and fallback. Inline math
 // must be recognized before Markdown consumes TeX escapes and emphasis.
 const MARK: char = '\u{e000}';
-fn mask_math(s: &str) -> (Cow<'_, str>, Vec<&str>) {
-    if (!s.contains('$') && !s.contains("\\(")) || s.contains(MARK) {
-        return (Cow::Borrowed(s), vec![]);
-    }
-    let mut math = Vec::new();
-    let mut out = String::new();
-    let mut last = 0;
-    let mut i = 0;
-    let bytes = s.as_bytes();
-    let mut protected = Parser::new(s)
+impl Index {
+    fn parser<'a>(&'a self, src: &'a str) -> impl Iterator<Item = (Event<'a>, Range<usize>)> + 'a {
+        Parser::new_with_broken_link_callback(
+            src,
+            Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+            Some(|link: BrokenLink<'_>| {
+                self.references
+                    .get(&link.reference.to_lowercase())
+                    .map(|(url, title)| (url.clone().into(), title.clone().into()))
+            }),
+        )
         .into_offset_iter()
-        .filter_map(|(e, r)| {
-            matches!(
-                e,
-                Event::Code(_)
-                    | Event::Start(Tag::CodeBlock(_))
-                    | Event::Html(_)
-                    | Event::InlineHtml(_)
-            )
-            .then_some(r)
-        })
-        .peekable();
-    while i < bytes.len() {
-        while protected.peek().is_some_and(|r| r.end <= i) {
-            protected.next();
+    }
+    fn mask_math<'a>(&self, s: &'a str) -> (Cow<'a, str>, Vec<&'a str>) {
+        if (!s.contains('$') && !s.contains("\\(")) || s.contains(MARK) {
+            return (Cow::Borrowed(s), vec![]);
         }
-        if let Some(r) = protected.peek()
-            && r.start <= i
-        {
-            i = r.end;
-            continue;
-        }
-        let close: &[u8] = match bytes[i] {
-            b'\\' if bytes.get(i + 1) == Some(&b'(') => b"\\)",
-            b'\\' => {
-                i += 2;
+        let mut math = Vec::new();
+        let mut out = String::new();
+        let mut last = 0;
+        let mut i = 0;
+        let bytes = s.as_bytes();
+        // The end event spans the entire link. The previous child's end is
+        // the end of the visible label, just before the destination or reference.
+        let mut previous = 0;
+        let mut protected = self
+            .parser(s)
+            .filter_map(|(e, r)| {
+                let last = previous;
+                previous = if matches!(e, Event::Start(_)) {
+                    r.start
+                } else {
+                    r.end
+                };
+                match e {
+                    Event::Code(_) | Event::Start(Tag::CodeBlock(_)) | Event::Html(_) => Some(r),
+                    // Comparisons like x<y>z may look like a tag to Markdown.
+                    Event::InlineHtml(t) if t.contains(['$', '\\']) => Some(r),
+                    Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
+                        match link_type {
+                            LinkType::Inline | LinkType::Reference | LinkType::ReferenceUnknown => {
+                                Some(r.start..r.start + 1)
+                            }
+                            // In autolinks and shortcuts the label itself defines the target.
+                            _ => Some(r),
+                        }
+                    }
+                    Event::End(TagEnd::Link | TagEnd::Image) => Some(last..r.end),
+                    _ => None,
+                }
+            })
+            .peekable();
+        while i < bytes.len() {
+            while protected.peek().is_some_and(|r| r.end <= i) {
+                protected.next();
+            }
+            if let Some(r) = protected.peek()
+                && r.start <= i
+            {
+                i = r.end;
                 continue;
             }
-            b'$' if bytes.get(i + 1) == Some(&b'$') => b"$$",
-            b'$' if !bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) => b"$",
-            _ => {
-                i += 1;
+            let close: &[u8] = match bytes[i] {
+                b'\\' if bytes.get(i + 1) == Some(&b'(') => b"\\)",
+                b'\\' => {
+                    i += 2;
+                    continue;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'$') => b"$$",
+                b'$' if !bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) => b"$",
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let mut j = i + close.len();
+            let limit = protected.peek().map_or(bytes.len(), |r| r.start);
+            while j < limit && j - i <= 4096 && !matches!(bytes[j], b'\n' | 96) {
+                if bytes[j..].starts_with(close) {
+                    break;
+                }
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            if j <= i + close.len()
+                || j + close.len() > limit
+                || !bytes[j..].starts_with(close)
+                || (close == b"$"
+                    && (bytes[j - 1].is_ascii_whitespace()
+                        || bytes.get(j + 1).is_some_and(u8::is_ascii_digit)))
+            {
+                i += close.len();
                 continue;
             }
-        };
-        let mut j = i + close.len();
-        while j < bytes.len() && j - i <= 4096 && !matches!(bytes[j], b'\n' | 96) {
-            if bytes[j..].starts_with(close) {
-                break;
-            }
-            j += if bytes[j] == b'\\' { 2 } else { 1 };
+            out.push_str(&s[last..i]);
+            out.push_str(&format!("{MARK}{}{MARK}", math.len()));
+            last = j + close.len();
+            math.push(&s[i..last]);
+            i = last;
         }
-        if j <= i + close.len()
-            || j + close.len() > bytes.len()
-            || !bytes[j..].starts_with(close)
-            || (close == b"$"
-                && (bytes[j - 1].is_ascii_whitespace()
-                    || bytes.get(j + 1).is_some_and(u8::is_ascii_digit)))
-        {
-            i += close.len();
-            continue;
+        if math.is_empty() {
+            return (Cow::Borrowed(s), math);
         }
-        out.push_str(&s[last..i]);
-        out.push_str(&format!("{MARK}{}{MARK}", math.len()));
-        last = j + close.len();
-        math.push(&s[i..last]);
-        i = last;
+        out.push_str(&s[last..]);
+        (Cow::Owned(out), math)
     }
-    if math.is_empty() {
-        return (Cow::Borrowed(s), math);
-    }
-    out.push_str(&s[last..]);
-    (Cow::Owned(out), math)
 }
 
 pub fn alt_text<'a>(events: &mut impl Iterator<Item = Event<'a>>) -> String {
@@ -535,6 +581,50 @@ mod tests {
         );
         assert_eq!(d.raw(2), "$$\nx_1\n$$");
     }
+    #[test]
+    fn display_delimiters_cannot_borrow_a_closer_from_code() {
+        let doc = Index::build("$$\n~~~sh\necho hi\n$$\n~~~\n\n# End".into(), 32);
+        assert_eq!(doc.resolve("#end"), Some(2));
+        assert_eq!(doc.literal(1), "echo hi\n$$");
+        let doc = Index::build("`begin\n$$n^2$$\nend`\n\n$$x<y>z$$".into(), 32);
+        assert_eq!(doc.literal(0), "begin $$n^2$$ end");
+        assert_eq!(doc.blocks[1].0, "math_block");
+    }
+
+    #[test]
+    fn math_in_labels_does_not_change_targets() {
+        let raw = "[$x^2$](https://host/$id$) ![pic](img-$id$.png) [go][ref$id$] \
+            <https://host/$x$> <a@example.org> $x<y>z$\n\n[ref$id$]: README.md";
+        let doc = Index::build(raw.into(), 64);
+        let events = doc.events(0);
+        let urls = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+                    Some(dest_url.as_ref())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            urls,
+            [
+                "https://host/$id$",
+                "img-$id$.png",
+                "README.md",
+                "https://host/$x$",
+                "mailto:a@example.org"
+            ]
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::InlineMath(_)))
+                .count(),
+            2
+        );
+    }
+
     #[test]
     fn references() {
         let d = Index::build("[go][ref]\n\n# End\n\n[ref]: #end\n".into(), 1);

@@ -503,6 +503,15 @@ mod tests {
         assert!(!body.contains("<img "));
     }
     #[test]
+    fn email_and_case_insensitive_web_links() {
+        let s = sample("<reader@example.org> [docs](HTTPS://example.org/$name$)");
+        let part = fragment(&s, false, 0);
+        assert!(part.contains(r#"href="mailto:reader@example.org""#));
+        assert!(part.contains(r#"href="HTTPS://example.org/$name$""#));
+        assert_eq!(part.matches(r#"target="_blank""#).count(), 2);
+    }
+
+    #[test]
     fn local_images() {
         let s = sample("![waves](waves.png)");
         assert!(fragment(&s, true, 0).contains("data:image/png;base64,"));

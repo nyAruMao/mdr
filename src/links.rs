@@ -12,9 +12,10 @@ use std::{
 };
 
 pub fn external(href: &str) -> bool {
-    ["https://", "http://", "mailto:"]
-        .iter()
-        .any(|prefix| href.starts_with(prefix))
+    ["https://", "http://", "mailto:"].iter().any(|prefix| {
+        href.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    })
 }
 
 fn markdown(path: &Path) -> bool {
