@@ -116,7 +116,12 @@ td .math-inline, th .math-inline { white-space: nowrap }
 .math-inline { display: inline-block; vertical-align: middle; margin-inline: .1em;
   max-width: calc(100% - .2em); overflow-x: auto; line-height: normal }
 .math-block { display: block; padding: .7em 0; font-size: 1.25em; overflow-x: auto }
-math { font-family: "STIX Two Math", "Cambria Math", math }
+@font-face {
+  font-family: "mdr math";
+  src: url("STIXTwoMath.otf") format("opentype");
+  font-display: swap;
+}
+math { font-family: "mdr math", "STIX Two Math", "Cambria Math", math }
 ::selection { background: var(--select); color: var(--ink) }
 footer { bottom: 0; height: 50px; border-top: 1px solid var(--rule); justify-content: space-between;
   color: var(--muted); font-size: 13px }

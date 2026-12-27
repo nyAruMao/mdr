@@ -15,3 +15,10 @@ tar xOf mermaid.tgz package/LICENSE > mermaid.LICENSE
   tar xOf mermaid.tgz package/dist/mermaid.min.js
 } | gzip -9n > mermaid.min.js.gz
 ```
+
+# STIX Two Math
+
+The local reader serves the unmodified `latex_rust::STIX_TWO_MATH_OTF` static
+used by the terminal renderer. Its [SIL Open Font License](STIXTwoMath.OFL.txt)
+is copied from `fonts/stix-two-math/OFL.txt` in latex-rust 3.1.0 and is also
+available at `STIXTwoMath.OFL.txt` relative to the document URL.

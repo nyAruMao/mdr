@@ -190,6 +190,15 @@ def check_reader(browser):
         assert page.locator("article img").count() == 1
         assert page.locator(".math-block math").count() == 4
         assert page.locator("article mfrac").count() >= 3
+        assert page.evaluate("""async () => {
+            await document.fonts.ready;
+            return [...document.fonts].some(f => f.family.includes("mdr math") && f.status === "loaded");
+        }""")
+        assert requests.count(url + "STIXTwoMath.otf") == 1
+        # A fallback text font can draw a one-line brace beside two rows.
+        assert page.locator(".math-block mo").evaluate_all("""ops => ops.some(op =>
+            op.textContent === "{" && op.getBoundingClientRect().height > 2 * parseFloat(getComputedStyle(op).fontSize)
+        )""")
         assert page.locator("article .align-right").count() > 0
         assert not any(url.endswith("mermaid.min.js") for url in requests)
 
@@ -291,6 +300,8 @@ def check_reader(browser):
             page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
             page.goto(long_url)
             assert page.locator(".block").count() == 64
+            assert page.evaluate("""performance.getEntriesByType("resource")
+                .every(r => !r.name.endsWith("/STIXTwoMath.otf"))""")
             page.locator('a[href="#finish"]').click()
             page.locator('.block.active[data-id="959"]').wait_for()
             assert page.url.endswith("#finish")

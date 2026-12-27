@@ -262,7 +262,7 @@ fn send(req: Request, mime: &str, mut resp: Response<impl Read>) {
         ("X-Content-Type-Options", "nosniff"),
         (
             "Content-Security-Policy",
-            "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; font-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
         ),
     ] {
         resp.add_header(Header::from_bytes(k, v).unwrap());
@@ -365,6 +365,19 @@ impl Reader {
                 };
                 (HTML, html)
             }
+            "STIXTwoMath.otf" => {
+                // Reuse the terminal renderer's static font. A browser requests
+                // it only when there is actual MathML in a mounted chunk.
+                return send(
+                    req,
+                    "font/otf",
+                    Response::from_data(latex_rust::STIX_TWO_MATH_OTF),
+                );
+            }
+            "STIXTwoMath.OFL.txt" => (
+                "text/plain; charset=utf-8",
+                include_str!("web/vendor/STIXTwoMath.OFL.txt").to_owned(),
+            ),
             "reader.js" => (JS, include_str!("web/reader.js").to_owned()),
             "diagram-worker.js" if self.images => {
                 (JS, include_str!("web/diagram-worker.js").to_owned())

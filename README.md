@@ -69,7 +69,9 @@ for window in query("--sessions"):
 
 ## HTML 阅读器
 
-`mdr demo.md --html` 在 127.0.0.1 的临时端口启动服务并打开浏览器。加 `--no-open` 只输出访问地址。阅读期间保持进程运行，按 Ctrl-C 停止。网页支持目录、明暗主题和实时选区。公式由 math-core 转为原生 MathML，本地图片嵌入页面，`--images off` 可禁用。原文中的 HTML 以文字显示。无需 TeX Live 或在线资源。
+`mdr demo.md --html` 在 127.0.0.1 的临时端口启动服务并打开浏览器。加 `--no-open` 只输出访问地址。阅读期间保持进程运行，按 Ctrl-C 停止。网页支持目录、明暗主题和实时选区。本地图片嵌入页面，`--images off` 可禁用。原文中的 HTML 以文字显示。
+
+math-core 将公式转为原生 MathML。浏览器首次排版公式时从本机加载内嵌的 STIX Two Math 字体，让括号随矩阵或分段函数的高度伸缩。过宽的公式可以单独横向滚动。`--images off` 不影响数学排版，无需 TeX Live 或在线资源。
 
 ### Mermaid 图表
 

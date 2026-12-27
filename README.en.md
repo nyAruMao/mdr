@@ -58,7 +58,9 @@ Clients use private Unix sockets under `$XDG_RUNTIME_DIR/mdr/` or a per-user tem
 
 ## HTML reader
 
-`mdr demo.md --html` starts a local server on a temporary loopback port and opens a browser. Add `--no-open` to print the URL only. Keep the process running while reading and press Ctrl-C to stop. The page provides an outline, light and dark themes, native MathML via math-core, and embedded local images. Raw HTML displays as text.
+`mdr demo.md --html` starts a local server on a temporary loopback port and opens a browser. Add `--no-open` to print the URL only. Keep the process running while reading and press Ctrl-C to stop. The page provides an outline, light and dark themes, live selections and embedded local images. Raw HTML displays as text.
+
+mdr uses math-core to generate native MathML. The browser loads the bundled STIX Two Math font locally when it first lays out a formula, so delimiters stretch to fit matrices and piecewise functions. Wide formulas scroll horizontally within the page. Math works with `--images off` and requires no TeX Live or internet connection.
 
 ### Mermaid
 
