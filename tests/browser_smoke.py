@@ -348,6 +348,21 @@ def check_reader(browser):
             keys("V")
             assert wait("326")["text"] == "名称\t说明\t数量\t编号\t公式\t排名\n示例\t前\n后\t326\tABCDEFGHIJKLMNOP\t$x^2$\t1"
             page.close()
+        code = long_doc.with_name("code.md")
+        source = "def hello():\n    return '<script>中文</script> & more'"
+        code.write_text(f"~~~python extra\n{source}\n~~~")
+        with reader(code) as (code_url, sid):
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(code_url)
+            body = page.locator('pre[data-lang="python"] > code')
+            assert body.text_content() == source + "\n"
+            assert body.locator(".keyword").count() >= 2
+            assert body.locator("script").count() == 0
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+            assert body.evaluate("el => el.scrollWidth > el.clientWidth")
+            body.evaluate("el => getSelection().selectAllChildren(el)")
+            assert wait("hello")["text"] == source
+            page.close()
         charts = long_doc.with_name("charts.md")
         charts.write_text("intro\n\n" * 130 + """```mermaid
 invalid graph

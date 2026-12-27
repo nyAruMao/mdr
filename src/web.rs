@@ -1,6 +1,7 @@
 //! Only the embedded frontend and this document's chunks are reachable.
 use crate::{
     STOP,
+    code::{self, Tone},
     document::{Index, alt_text},
     links::external,
     math, picture,
@@ -72,6 +73,38 @@ fn formula(tex: &str, block: bool) -> String {
         .unwrap_or_else(|| format!("<code>{raw}</code>"));
     format!("<span class=\"formula math-{kind}\" data-literal=\"{raw}\">{inner}</span>")
 }
+fn code_block(language: &str, source: &str) -> String {
+    if language.eq_ignore_ascii_case("mermaid") {
+        return format!(
+            r#"<pre><code class="language-mermaid">{}</code></pre>"#,
+            esc(source)
+        );
+    }
+    let mut out = if language.is_empty() {
+        r#"<pre class="source"><code>"#.to_string()
+    } else {
+        let tag = esc(language);
+        format!(r#"<pre class="source" data-lang="{tag}"><code class="language-{tag}">"#)
+    };
+    for (text, tone) in code::spans(language, source) {
+        let class = match tone {
+            Tone::Plain => {
+                out.push_str(&esc(text));
+                continue;
+            }
+            Tone::Keyword => "keyword",
+            Tone::Name => "name",
+            Tone::Type => "type",
+            Tone::String => "string",
+            Tone::Literal => "literal",
+            Tone::Comment => "comment",
+        };
+        write!(out, r#"<span class="{class}">{}</span>"#, esc(text)).unwrap();
+    }
+    out.push_str("</code></pre>");
+    out
+}
+
 fn fragment(state: &Session, images: bool, chunk: usize) -> String {
     let mut out = String::new();
     for i in state.doc.range(chunk) {
@@ -82,6 +115,10 @@ fn fragment(state: &Session, images: bool, chunk: usize) -> String {
             // the reader's own allowlist instead of default HTML rendering.
             let item = match e {
                 Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    let (lang, source) = code::block(kind, &mut events);
+                    Event::Html(code_block(&lang, &source).into())
+                }
                 Event::Start(Tag::HtmlBlock) => Event::Html("<pre>".into()),
                 Event::End(TagEnd::HtmlBlock) => Event::Html("</pre>".into()),
                 Event::Start(Tag::Image { dest_url, .. }) => Event::InlineHtml(

@@ -90,7 +90,7 @@ fn rule(out: &mut Lines, widths: &[usize], padded: bool) {
         line.width(),
         &Style {
             attrs: DIM,
-            link: None,
+            ..Style::default()
         },
     );
     out.newline();
@@ -187,7 +187,7 @@ fn draw_record<'a>(
     let normal = Style::default();
     let border = Style {
         attrs: DIM,
-        link: None,
+        ..Style::default()
     };
     for y in 0..columns.iter().map(|c| c.len()).max().unwrap_or_default() {
         for (x, column) in columns.iter().enumerate() {

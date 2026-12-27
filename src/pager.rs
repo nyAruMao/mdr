@@ -522,7 +522,8 @@ impl Pager {
     }
     fn hit(&mut self, x: usize, y: usize) -> Point {
         let mut p = self.advance(self.top, true, y.min(self.cfg.height - 1));
-        p.col = self.row(p).snap(x);
+        let row = self.row(p);
+        p.col = row.snap(x.saturating_sub(row.inset()));
         p
     }
     fn mouse(&mut self, event: MouseEvent) {
@@ -685,7 +686,8 @@ impl Pager {
         if side == 0
             && let Some(y) = positions.iter().position(|p| *p == self.cursor.line())
         {
-            write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, self.cursor.col + 1).unwrap();
+            let col = self.cursor.col + self.row(self.cursor).inset();
+            write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, col + 1).unwrap();
         }
         io::stdout().lock().write_all(out.as_bytes())?;
         io::stdout().flush()
@@ -907,6 +909,31 @@ mod tests {
             s.read(None, false).unwrap()["text"],
             format!("start\n\n{expected}\n\nend")
         );
+    }
+
+    #[test]
+    fn code_selection_ignores_gutter_label_and_wraps() {
+        let source = "def hello():\n\treturn '中文👩‍💻'\n\n# end";
+        let s = reader(&format!("~~~python\n{source}\n~~~"));
+        for width in [2, 5, 12, 50] {
+            let mut p = Pager::new(&s, Config { width, ..CFG });
+            let mut line = String::new();
+            p.row(Point::default()).draw(&mut line, true, None);
+            assert_eq!(line.contains("python"), width == 50);
+            assert!(line.ends_with("\x1b[0m"));
+            keys(&mut p, "VG");
+            assert_eq!(s.read(None, false).unwrap()["text"], source);
+        }
+        let mut p = Pager::new(&s, CFG);
+        mouse(&mut p, Mouse::Down(Left), 6, 0);
+        mouse(&mut p, Mouse::Up(Left), 10, 0);
+        assert_eq!(s.read(None, false).unwrap()["text"], "hello");
+        mouse(&mut p, Mouse::Down(Left), 14, 1);
+        mouse(&mut p, Mouse::Up(Left), 17, 1);
+        assert_eq!(s.read(None, false).unwrap()["text"], "中文");
+        p.resize(Config { width: 7, ..CFG });
+        keys(&mut p, "ggvjl");
+        assert_eq!(s.read(None, false).unwrap()["text"], "def hel");
     }
 
     #[test]

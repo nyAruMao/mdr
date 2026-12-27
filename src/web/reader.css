@@ -70,6 +70,27 @@ article pre, article code, kbd { font-family: ui-monospace, monospace; backgroun
   border-radius: 5px; padding: .14em .36em; font-size: .87em }
 article pre { overflow: auto; line-height: 1.7; padding: 1em 1.25em }
 pre code { padding: 0; font-size: 1em }
+article pre.source {
+  --keyword: #7943a0; --name: #185f9e; --type: #106a72; --literal: #984b0d;
+  --string: #23723c; --comment: #5d706f;
+  background: #eef3f2; color: #243540; border-left: 3px solid #4d9b89;
+  padding: 0; border-radius: 7px; font-size: .83em; line-height: 1.65;
+}
+.dark article pre.source {
+  --keyword: #ceaaff; --name: #80caff; --type: #6fdcd1; --literal: #ffc485;
+  --string: #a5dca0; --comment: #91a5b8;
+  background: #1a222b; color: #d9e2eb; border-color: #58ad9c;
+}
+.source code { display: block; padding: 1em 1.25em; overflow-x: auto; tab-size: 4; background: transparent }
+.source[data-lang]::before { content: attr(data-lang); display: block; user-select: none;
+  color: var(--accent); font: 600 12px/1.3 ui-monospace, monospace; padding: 1em 1.55em 0 }
+.source[data-lang] code { padding-top: .55em }
+.source .keyword { color: var(--keyword) }
+.source .name { color: var(--name) }
+.source .type { color: var(--type) }
+.source .literal { color: var(--literal) }
+.source .string { color: var(--string) }
+.source .comment { color: var(--comment) }
 article pre.diagram { position: relative; padding: 2.5em 1em 1em; background: var(--paper);
   border: 1px solid var(--rule); border-radius: 10px }
 .diagram code { background: transparent }

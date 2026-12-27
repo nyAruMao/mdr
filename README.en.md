@@ -81,6 +81,10 @@ Headings can use explicit IDs such as `## Equations {#formulas}`. Otherwise the 
 
 Use the browser's Back and Forward controls to revisit locations. Browser search covers mounted chunks. To select a long document use `ggVG` and Ctrl-C to copy it.
 
+## Code blocks
+
+Label a fence with `rust`, `python`, `sh` or another supported language for offline highlighting with syntect in both readers. Unlabelled or unknown languages, blocks over 64 KiB and lines over 2048 bytes use a single text color for the whole block. The terminal wraps long lines and shows the language at the top right when space permits. The browser scrolls long lines within the block. Selections omit the gutter and language label. Selecting a whole code block preserves source tabs.
+
 ## Tables
 
 Both views support pipe tables, alignment, escaped pipes and explicit `<br>` breaks in cells. The terminal wraps cells independently, removes separator padding if needed and switches to one record at a time in very narrow windows. Table images appear as references. Wide browser tables scroll horizontally inside the page.

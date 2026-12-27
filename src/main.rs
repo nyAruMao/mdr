@@ -1,3 +1,4 @@
+mod code;
 mod document;
 mod layout;
 mod links;

@@ -1,4 +1,5 @@
 //! Block-local terminal layout. Positions use display cells, never UTF-8 offsets.
+mod panel;
 mod table;
 
 use crate::{
@@ -64,6 +65,7 @@ const DECORATION: u16 = 512;
 #[derive(Default, Clone, PartialEq)]
 struct Style {
     attrs: u16,
+    tone: crate::code::Tone,
     link: Option<Arc<str>>,
 }
 #[derive(Clone)]
@@ -81,6 +83,7 @@ pub struct Graphic {
 #[derive(Clone, Default)]
 pub struct Row {
     runs: Vec<Run>,
+    panel: Option<Arc<panel::Panel>>,
     pub width: usize,
     pub soft: bool,
     pub graphic: Option<Graphic>,
@@ -165,6 +168,12 @@ impl Row {
             .filter(|s| s.starts_with('#') || external(s) || relative(s).is_some())
     }
     pub fn draw(&self, out: &mut String, style: bool, highlight: Option<(usize, usize)>) {
+        if let Some(panel) = &self.panel {
+            if style {
+                return self.draw_code(out, panel, highlight);
+            }
+            out.extend(std::iter::repeat_n(' ', self.inset()));
+        }
         let mut active = 0;
         let mut link = None;
         for (x, g, run) in self.cells() {
@@ -315,10 +324,13 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
     let mut events = events.into_iter();
     let mut lists = Vec::<Option<u64>>::new();
     let mut quotes = 0;
-    let mut code = false;
     let mut stack = vec![];
     while let Some(e) = events.next() {
         match e {
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let (lang, source) = crate::code::block(kind, &mut events);
+                lines.code(&lang, &source);
+            }
             Event::Start(Tag::Table(a)) => table::render(s, &mut lines, &a, &mut events),
             Event::Start(Tag::Image { dest_url, .. }) => {
                 let alt = clean(&alt_text(&mut events));
@@ -353,11 +365,6 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                     Tag::Strong => lines.style.attrs |= BOLD,
                     Tag::Emphasis => lines.style.attrs |= EM,
                     Tag::Strikethrough => lines.style.attrs |= STRIKE,
-                    Tag::CodeBlock(_) => {
-                        lines.flush();
-                        code = true;
-                        lines.style.attrs |= DIM;
-                    }
                     Tag::Link { dest_url, .. } => {
                         let url = clean(&dest_url).replace('\n', "");
                         lines.style.attrs |= if external(&url) {
@@ -401,10 +408,6 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                         quotes -= 1;
                         lines.flush();
                     }
-                    TagEnd::CodeBlock => {
-                        code = false;
-                        lines.flush();
-                    }
                     TagEnd::Item | TagEnd::Paragraph | TagEnd::Heading(_) => lines.flush(),
                     TagEnd::Link => {
                         if let Some(href) = finished.link.as_ref().filter(|s| !s.is_empty()) {
@@ -427,19 +430,7 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                     _ => {}
                 }
             }
-            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => {
-                let t = clean(&t);
-                if code {
-                    for part in t.split_inclusive('\n') {
-                        if lines.current.width == 0 {
-                            lines.text("  ")
-                        }
-                        lines.text(part);
-                    }
-                } else {
-                    lines.text(&t)
-                }
-            }
+            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) => lines.text(&clean(&t)),
             Event::Code(ref t) | Event::InlineMath(ref t) => {
                 let old = lines.style.attrs;
                 if matches!(e, Event::Code(_)) {
@@ -536,12 +527,12 @@ impl Selection {
                     continue;
                 }
             }
-            // A complete table is a logical grid, independent of the viewport.
-            // Partial selections still use the exact cells highlighted on screen.
-            let table_from_start = s.doc.blocks[i].0 == "table"
+            // Whole tables and code blocks retain source tabs. Partial selections
+            // still use the exact cells highlighted on screen.
+            let literal_from_start = matches!(s.doc.blocks[i].0, "table" | "fence" | "code_block")
                 && (i > self.a.block || (self.a.row == 0 && self.a.col == 0));
             let rows = std::cell::LazyCell::new(|| render(s, i, self.cfg));
-            if table_from_start
+            if literal_from_start
                 && (i < self.b.block
                     || (self.b.row >= rows.len() - 1
                         && (self.linewise || self.b.col >= rows.last()?.snap(usize::MAX))))
