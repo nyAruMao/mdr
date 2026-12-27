@@ -1,0 +1,123 @@
+:root {
+  color-scheme: light;
+  --bg: #faf9f6; --paper: #fffefa; --ink: #202523; --muted: #6b706c;
+  --rule: #dfdfd8; --detail: #edece6; --accent: #146451; --wash: #e3f1e9;
+  --select: #ffe29a; --bar: 60px;
+  font: 15px/1.5 system-ui, sans-serif;
+}
+:root.dark {
+  color-scheme: dark;
+  --bg: #191d20; --paper: #202627; --ink: #e5e6de; --muted: #a0ada9;
+  --rule: #384342; --detail: #293333; --accent: #82d5b4; --wash: #273e38;
+  --select: #785821;
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { background: var(--bg); color: var(--ink); margin: 0 }
+button { cursor: pointer; background: none; border: 0; color: inherit; font: inherit;
+  display: inline-flex; align-items: center; gap: 7px; border-radius: 7px; padding: 7px 10px }
+button:hover, button[aria-expanded=true] { background: var(--wash); color: var(--accent) }
+svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; width: 19px; height: 19px }
+header, footer, nav { user-select: none }
+header, footer { position: fixed; inset-inline: 0; display: flex; align-items: center;
+  background: var(--paper); z-index: 2; font-size: 14px; padding: 0 clamp(16px,4vw,70px) }
+header { top: 0; height: var(--bar); border-bottom: 1px solid var(--rule); gap: 12px }
+.brand { color: var(--accent); display: flex; gap: 9px; align-items: center;
+  font: bold 21px/1 ui-monospace, monospace; letter-spacing: -1px }
+.brand svg { width: 26px; height: 26px }
+.filename { border-left: 1px solid var(--rule); padding-left: 20px; margin: 0 auto 0 8px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#identifier { flex: none; font: 13px ui-monospace, monospace; color: var(--muted); border: 1px solid var(--rule) }
+#identifier.live { background: var(--wash); color: var(--accent) }
+progress { position: absolute; bottom: -1px; left: 0; height: 2px; width: 100%;
+  accent-color: var(--accent); border: none; background: transparent }
+progress::-webkit-progress-bar { background: transparent }
+progress::-webkit-progress-value { background: var(--accent) }
+main { display: grid; grid-template-columns: 200px minmax(0, 730px); justify-content: center;
+  gap: clamp(30px,5vw,92px); padding: calc(var(--bar) + 50px) 5vw 130px }
+nav { position: sticky; top: calc(var(--bar) + 48px); align-self: start;
+  max-height: calc(100vh - 180px); overflow: auto; font-size: 14px }
+nav h2 { font-size: 14px; margin: 0; font-weight: 650; letter-spacing: .06em }
+nav h2 { padding: 6px 14px 15px }
+#outline button { text-align: left; display: block; width: 100%; color: var(--muted);
+  padding: 9px 14px; overflow-wrap: anywhere }
+#outline .sub { padding-left: 26px }
+#outline button.current { color: var(--accent); background: var(--wash); font-weight: 600 }
+article { min-width: 0; outline: none; font: 18px/1.9 Georgia, "Noto Serif CJK SC", serif;
+  overflow-wrap: anywhere; padding-bottom: 12vh }
+article > section { display: flow-root }
+.block { position: relative; margin: 1.15em 0; scroll-margin: 22vh 0 }
+.block:first-child, .block:first-child > :first-child { margin-top: 0 }
+.block.active::before { content: ""; position: absolute; left: -17px; top: .35em;
+  height: 1.35em; width: 3px; border-radius: 2px; background: var(--accent) }
+article h1, article h2, article h3, article h4 { line-height: 1.35; font-family: system-ui, sans-serif;
+  margin: 1.65em 0 .55em; letter-spacing: -.025em; text-wrap: balance }
+article h1 { font-size: clamp(30px,3.2vw,40px); font-weight: 720 }
+article h2 { font-size: 1.38em }
+article a { color: var(--accent); text-underline-offset: .2em }
+article p { margin: .8em 0 }
+article ul, article ol { padding-left: 1.45em }
+article li::marker { color: var(--accent) }
+article hr { border: 0; border-top: 1px solid var(--rule); margin: 2em 0 }
+article pre, article code, kbd { font-family: ui-monospace, monospace; background: var(--detail);
+  border-radius: 5px; padding: .14em .36em; font-size: .87em }
+article pre { overflow: auto; line-height: 1.7; padding: 1em 1.25em }
+pre code { padding: 0; font-size: 1em }
+article pre.diagram { position: relative; padding: 2.5em 1em 1em; background: var(--paper);
+  border: 1px solid var(--rule); border-radius: 10px }
+.diagram code { background: transparent }
+.diagram img { margin: 0 auto; cursor: pointer; border-radius: 0 }
+.diagram button { position: absolute; top: .4em; right: .6em; color: var(--accent);
+  font: 500 13px system-ui, sans-serif; padding: .35em .7em }
+.diagram button::after { content: attr(aria-label) }
+.diagram-error::before { content: "Mermaid 无法渲染，显示源码"; display: block;
+  margin-bottom: .6em; color: var(--muted); font: 13px system-ui, sans-serif }
+article blockquote { border-left: 3px solid var(--accent); margin: 1.7em 0; padding: .1em 1.25em;
+  background: var(--wash); font-size: .94em }
+article img { max-width: 100%; display: block; margin: 1.75em auto; border-radius: 7px }
+article p:has(> img:first-child + em:last-child) { text-align: center; color: var(--muted); font-size: .88em }
+article p:has(> img:first-child + em:last-child) img { margin-bottom: .55em }
+article table { border-collapse: collapse; width: 100%; font-size: .94em }
+th, td { padding: .48em 1em; text-align: left; border-bottom: 1px solid var(--rule) }
+th { background: var(--detail); font: 600 .95em system-ui, sans-serif; padding-block: .85em }
+.align-center { text-align: center }
+.align-right { text-align: right }
+.block:has(table) { overflow-x: auto }
+.math-inline { margin-inline: .1em }
+.math-block { display: block; padding: .7em 0; font-size: 1.25em; overflow-x: auto }
+math { font-family: "STIX Two Math", "Cambria Math", math }
+::selection { background: var(--select); color: var(--ink) }
+footer { bottom: 0; height: 50px; border-top: 1px solid var(--rule); justify-content: space-between;
+  color: var(--muted); font-size: 13px }
+kbd { font-size: 12px; padding: 2px 6px; color: var(--ink) }
+#hint kbd:not(:first-child), #hint span { margin-left: 10px }
+#hint span { padding-left: 16px; border-left: 1px solid var(--rule) }
+#tools { display: flex; gap: 12px; align-items: center }
+#tools strong, output { color: var(--accent) }
+@media (max-width: 850px) {
+  main { display: block; margin: auto; max-width: 760px; padding: 96px 7vw 72px }
+  nav, #hint span { display: none }
+  article { font-size: 17px }
+  header { gap: 4px }
+  .filename { padding-left: 12px }
+}
+@media (max-width: 520px) {
+  footer { padding-inline: 10px }
+  #tools { gap: 4px }
+  #tools strong, #cancel kbd { display: none }
+  footer:has(#message:not(:empty)) #hint { display: none }
+}
+.extract { position: fixed; left: -10000px; top: 0 }
+.extract [data-literal] { white-space: pre-wrap }
+main:has(nav[hidden]) { grid-template-columns: minmax(0,730px) }
+::highlight(caret) { background: var(--accent); color: var(--paper) }
+.extract.pre { white-space: pre-wrap }
+.block.in-range { background: var(--select) }
+/* Keep MathML alignment under the same strict CSP as the rest of the reader. */
+math [data-layout*="text-align: left"] { text-align: left; justify-items: start }
+math [data-layout*="text-align: right"] { text-align: right; justify-items: end }
+math [data-layout*="padding-left: 0;"] { padding-left: 0 }
+math [data-layout*="padding-right: 0;"] { padding-right: 0 }
+math [data-layout*="padding-left:1em;"] { padding-left: 1em }
+math [data-layout*="padding-top: 0;"] { padding-block: 0 }
+math [data-layout*="width: 100%"] { width: 100% }

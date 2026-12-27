@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{title}} · mdr</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="reader.css">
+  <script defer src="reader.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6C9 4 6 4 2 4v15c4 0 7 0 10 2 3-2 6-2 10-2V4c-4 0-7 0-10 2v15M17 4v7"/></svg>mdr</div>
+    <span class="filename">{{title}}</span>
+    <button id="theme" aria-label="切换明暗主题" title="切换明暗主题"><svg viewBox="0 0 24 24"><path d="M20.8 14.5A9 9 0 0 1 9.5 3.2a9 9 0 1 0 11.3 11.3Z"/></svg></button>
+    <button id="identifier" data-session="{{session}}" title="复制会话 ID">{{session}}</button>
+    <progress id="progress" max="1" value="0" aria-label="阅读进度"></progress>
+  </header>
+  <main>
+    <nav><h2>目录</h2><div id="outline">{{outline}}</div></nav>
+    <article tabindex="0" aria-label="文档" data-images="{{images}}">{{body}}</article>
+  </main>
+  <footer>
+    <div id="hint"><kbd>j</kbd> <kbd>k</kbd> 移动 <kbd>v</kbd> 选字 <kbd>V</kbd> 选块 <span>也可直接拖选文字</span></div>
+    <div id="tools" hidden>
+      <strong id="mode">选择</strong>
+      <button id="cancel">取消 <kbd>Esc</kbd></button>
+    </div>
+    <output id="message" role="status"></output>
+  </footer>
+</body>
+</html>

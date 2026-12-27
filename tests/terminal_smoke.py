@@ -1,0 +1,117 @@
+"""Exercise the installed terminal protocol through a real PTY, with stdlib only."""
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import struct
+import subprocess
+from tempfile import TemporaryDirectory
+import termios
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = os.environ.get("MDR_BIN", str(ROOT / "target/release/mdr"))
+
+
+def query(*args):
+    return json.loads(subprocess.check_output([BIN, *args]))
+
+
+def mouse(button, x, y, up=False):
+    return f"\033[<{button};{x};{y}{'m' if up else 'M'}".encode()
+
+
+@contextmanager
+def reader(path, *args):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 50, 500, 200))
+    original = termios.tcgetattr(slave)
+    process = subprocess.Popen([BIN, path, *args], stdin=slave, stdout=slave, stderr=slave)
+    buf = bytearray()
+
+    def frame(keys=b"", marker=b"\033[10;1H"):
+        buf.clear()
+        if keys:
+            os.write(master, keys)
+        deadline = time.monotonic()+4
+        while time.monotonic() < deadline:
+            if select.select([master], [], [], 0.01)[0]:
+                buf.extend(os.read(master, 65536))
+            elif marker in buf:
+                break
+            elif process.poll() is not None:
+                break
+        assert marker in buf, (process.poll(), buf[-300:])
+        return bytes(buf)
+
+    try:
+        first = frame()
+        assert b"\033[?1049h" in first
+        assert (b"\033[?1006h" in first) == ("--no-mouse" not in args)
+        frame.first = first
+        yield frame
+        last = frame(b"q", b"\033[?1049l")
+        assert b"\033[?25h" in last
+        assert (b"\033[?1006l" in last) == ("--no-mouse" not in args)
+        assert process.wait(timeout=3) == 0
+        assert termios.tcgetattr(slave) == original
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+
+
+def check(temp):
+    path = Path(temp) / "mouse.md"
+    path.write_text("你👩‍💻好 hello\n\n[链接](#end)\n\n" +
+                    "\n\n".join(f"line {i}" for i in range(200)) + "\n\n## 完成 {#end}")
+    with reader(path, "--images", "off") as frame:
+        sid = query("--sessions")[0]["session_id"]
+        frame(mouse(0, 1, 1))
+        frame(mouse(32, 4, 1))
+        a = query("--selection", sid, "--context")
+        assert a["text"] == "你👩‍💻" and a["markdown"] == "你👩‍💻好 hello", a
+        frame(mouse(0, 6, 1, True))
+        assert query("--selection", a["selection_id"]) is None
+        assert query("--selection")["text"] == "你👩‍💻好"
+        frame(mouse(0, 6, 1) + mouse(32, 1, 1) + mouse(0, 1, 1, True))
+        assert query("--selection")["text"] == "你👩‍💻好"
+        frame(mouse(2, 1, 2))
+        assert query("--selection") is None
+        frame(mouse(0, 5, 1) + mouse(0, 5, 1, True))
+        frame(b"v")
+        assert query("--selection")["text"] == "好"
+        frame(b"\033")
+        frame(mouse(0, 1, 3))
+        assert "完成".encode() in frame(mouse(0, 1, 3, True))
+        assert "链接".encode() in frame(mouse(2, 1, 1))
+        assert "你".encode() not in frame(mouse(65, 1, 1))
+        assert "你".encode() in frame(mouse(64, 1, 1))
+        frame(b"ggVG")
+        a = query("--selection", "--context")
+        assert a["first_block"] == 0 and a["last_block"] == 202
+        assert a["markdown"] == path.read_text()
+        assert "line 160" in a["text"]
+    assert not query("--sessions")
+    with reader(path, "--no-mouse") as frame:
+        frame(b"vl")
+        assert query("--selection")["text"] == "你👩‍💻"
+        with reader(path, "--watch", "--no-mouse") as monitor:
+            assert "你👩‍💻".encode() in monitor.first
+            frame(b"l")
+            assert "你👩‍💻好".encode() in monitor()
+    with reader(ROOT / "demo.md", "--images", "kitty") as frame:
+        assert b"\033_Ga=t" in frame(b"G")
+    assert not query("--sessions")
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as temp:
+        os.environ["XDG_RUNTIME_DIR"] = temp
+        check(temp)
+    print("Terminal mouse, selection, graphics and restore checks passed.")

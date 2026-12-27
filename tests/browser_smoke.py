@@ -1,0 +1,236 @@
+"""Optional end-to-end check with Playwright and a locally installed Chromium."""
+
+import os
+from time import monotonic
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+from contextlib import contextmanager
+import subprocess
+import json
+import signal
+
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = os.environ.get("MDR_BIN", str(ROOT / "target/release/mdr"))
+
+
+def read_selection(identifier=None):
+    return json.loads(subprocess.check_output([BIN, "--selection", *([identifier] if identifier else [])]))
+
+
+@contextmanager
+def reader(path, *args):
+    proc = subprocess.Popen([BIN, "--html", "--no-open", *args, path], stdout=subprocess.PIPE, text=True)
+    try:
+        url = proc.stdout.readline().strip()
+        assert url.startswith("http://127.0.0.1:")
+        sessions = json.loads(subprocess.check_output([BIN, "--sessions"]))
+        sid = next(s["session_id"] for s in sessions if s["document"] == str(path))
+        yield url, sid
+    finally:
+        proc.send_signal(signal.SIGINT)
+        proc.wait(timeout=4)
+
+
+def check():
+    doc = ROOT / "demo.md"
+    with reader(doc) as (url, sid), sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
+        page = browser.new_page(viewport={"width": 1300, "height": 850})
+        page.set_default_timeout(3000)
+        errors = []
+        requests = []
+        page.on("request", lambda req: requests.append(req.url))
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+        page.goto(url)
+        page.wait_for_selector("#identifier")
+        assert page.locator("#identifier").inner_text() == sid
+        assert page.locator("article img").count() == 1
+        assert page.locator(".math-block math").count() == 4
+        assert page.locator("article mfrac").count() >= 3
+        assert page.locator("article .align-right").count() > 0
+        assert not any(url.endswith("mermaid.min.js") for url in requests)
+
+        def keys(*sequence):
+            for key in sequence:
+                page.keyboard.press(key)
+
+        def wait(text):
+            deadline = monotonic() + 3
+            while monotonic() < deadline:
+                item = read_selection(sid)
+                if item is None and text is None:
+                    return None
+                if item and text is not None and text in item["text"]:
+                    if page.locator("#identifier").inner_text() == item["selection_id"]:
+                        return item
+                page.wait_for_timeout(20)
+            raise AssertionError((text, item, errors, page.evaluate("() => [mode, anchor, current, virtual, totalBlocks, [...mounted], document.querySelector('#message').textContent]")))
+
+        keys("l", "l", "v")
+        start = wait("r")
+        assert start["text"] == "r"
+        keys("h", "h")
+        assert wait("mdr")["text"] == "mdr"
+        assert read_selection(start["selection_id"]) is None
+        keys("Escape")
+        wait(None)
+        keys("j", "v", "l", "l", "l")
+        assert wait("行内公式")["text"] == "行内公式"
+        keys("Escape", "]", "V", "j")
+        item = wait("等差数列\n")
+        assert r"\frac" in item["text"]
+        assert "\n\n\n" not in item["text"]
+        assert (item["start_line"], item["end_line"]) == (5, 9)
+        keys("Escape", "]", "V", "j")
+        wait("](waves.png)")
+        page.reload()
+        wait(None)
+        page.evaluate("scrollTo(0,0)")
+        x, y, end = page.evaluate("""() => {
+            const node = document.querySelector('h1').firstChild;
+            const r = document.createRange();
+            r.setStart(node, 0); r.setEnd(node, 3);
+            const box = r.getBoundingClientRect();
+            return [box.left+1, box.top+box.height/2, box.right-1];
+        }""")
+        page.mouse.move(x, y)
+        page.mouse.down()
+        page.mouse.move(end, y, steps=8)
+        assert wait("mdr")["text"] == "mdr"
+        page.mouse.up()
+        page.locator("#cancel").click()
+        wait(None)
+        keys("v", "l", "l", "Escape")
+        page.wait_for_timeout(120)
+        assert read_selection() is None
+        source = page.locator("code.language-mermaid").text_content().strip()
+        page.locator("#outline button", has_text="Mermaid").click()
+        diagram = page.locator("pre.diagram img")
+        diagram.wait_for()
+        assert diagram.evaluate("img => img.naturalWidth > 0 && img.src.startsWith('data:image/svg+xml')")
+        assert sum(url.endswith("mermaid.min.js") for url in requests) == 1
+        diagram.click()
+        assert wait("flowchart LR")["text"] == source
+        old = diagram.get_attribute("src")
+        page.locator("#theme").click()
+        page.wait_for_function("old => document.querySelector('.diagram img').src !== old", arg=old)
+        keys("Escape", "v")
+        assert wait("flowchart LR")["text"] == source
+        keys("Escape")
+        page.get_by_role("button", name="源码").click()
+        assert page.locator("code.language-mermaid").is_visible()
+        # Selecting past the visible code must not include the hidden SVG's literal twice.
+        page.evaluate("""() => {
+            const r = new Range();
+            r.setStart(document.querySelector("code.language-mermaid").firstChild, 0);
+            r.setEndAfter(document.querySelector("pre.diagram").closest(".block").nextElementSibling);
+            getSelection().removeAllRanges();
+            getSelection().addRange(r);
+        }""")
+        assert wait("复杂公式")["text"].count("flowchart LR") == 1
+        keys("Escape")
+        page.get_by_role("button", name="图表").click()
+        assert diagram.is_visible()
+        page.set_viewport_size({"width": 390, "height": 844})
+        assert page.evaluate("document.body.scrollWidth <= innerWidth")
+        assert not errors, errors
+        page.close()
+        paragraphs = [f"para-{i}" for i in range(1024)]
+        paragraphs[0] = "# Beginning"
+        paragraphs[1] = "[Go to end](#finish)"
+        paragraphs[959] = "## Last {#finish}"
+        long_doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "long.md"
+        long_doc.write_text("\n\n".join(paragraphs))
+        with reader(long_doc) as (long_url, sid):
+            page = browser.new_page(viewport={"width": 1300, "height": 850})
+            page.set_default_timeout(3000)
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+            page.goto(long_url)
+            assert page.locator(".block").count() == 64
+            page.locator('a[href="#finish"]').click()
+            page.locator('.block.active[data-id="959"]').wait_for()
+            assert page.url.endswith("#finish")
+            assert page.locator(".block.active").inner_text() == "Last"
+            keys("Backspace")
+            page.locator('.block.active[data-id="1"]').wait_for()
+            keys("g", "g", "V", "G")
+            entire = wait("para-1023")
+            assert (entire["first_block"], entire["last_block"]) == (0, 1023)
+            assert "para-777" in entire["text"] and "{#finish}" not in entire["text"]
+            assert page.locator(".block").count() <= 192
+            keys("o")
+            page.locator('.block.active[data-id="0"]').wait_for()
+            keys("Escape")
+            wait(None)
+            page.locator("#outline button").last.click()
+            page.locator('.block.active[data-id="959"]').wait_for()
+            page.locator('.block[data-id="960"]').wait_for()
+            page.locator('.block[data-id="0"]').wait_for(state="detached")
+            keys("V", "j")
+            item = wait("para-960")
+            assert "Last" in item["text"], item
+            assert (item["first_block"], item["last_block"]) == (959, 960), item
+            assert (item["start_line"], item["end_line"]) == (1919, 1921)
+            keys("Escape", "k", "[")
+            page.locator('.block.active[data-id="0"]').wait_for()
+            page.locator('.block[data-id="959"]').wait_for(state="detached")
+            page.evaluate("scrollTo(0, document.body.scrollHeight)")
+            page.locator('.block[data-id="1023"]').wait_for()
+            keys("V")
+            item = wait("para-")
+            assert item["first_block"] >= 960, item
+            keys("Escape")
+            wait(None)
+            assert page.locator(".block").count() <= 128
+            assert not errors, errors
+            page.close()
+        charts = long_doc.with_name("charts.md")
+        charts.write_text("intro\n\n" * 130 + """```mermaid
+invalid graph
+```
+
+```Mermaid
+sequenceDiagram
+    Alice->>Bob: Hello
+```
+""")
+        for images in ("auto", "off"):
+            with reader(charts, "--images", images) as (chart_url, sid):
+                page = browser.new_page()
+                page.set_default_timeout(4000)
+                requests.clear()
+                page.on("request", lambda req: requests.append(req.url))
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.goto(chart_url)
+                keys("G")
+                page.locator('.block.active[data-id="131"]').wait_for()
+                if images == "auto":
+                    page.locator("pre.diagram img").wait_for()
+                    page.locator("pre.diagram-error code").wait_for()
+                    assert "invalid graph" in page.locator("pre.diagram-error").inner_text()
+                    keys("V")
+                    assert wait("sequenceDiagram")["text"] == "sequenceDiagram\n    Alice->>Bob: Hello"
+                    keys("Escape", "g", "g")
+                    page.locator("pre.diagram").wait_for(state="detached")
+                    keys("G")
+                    page.locator("pre.diagram img").wait_for()
+                    assert sum(url.endswith("mermaid.min.js") for url in requests) == 1
+                else:
+                    assert page.locator("pre code:visible").count() == 2
+                    assert not any(url.endswith(("diagram-worker.js", "mermaid.min.js")) for url in requests)
+                assert all(url.startswith((chart_url, "data:")) for url in requests), requests
+                assert not errors, errors
+                page.close()
+        browser.close()
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory() as temp:
+        os.environ["XDG_RUNTIME_DIR"] = temp
+        check()
+    print("Chromium live selection checks passed.")

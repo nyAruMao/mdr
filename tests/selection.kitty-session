@@ -1,0 +1,7 @@
+os_window_title mdr · 实时选区
+os_window_size 94c 38c
+cd ..
+layout splits
+launch --var window=reader --title mdr target/release/mdr demo.md --images kitty
+launch --location=hsplit --bias=32 --title "实时选区" target/release/mdr --watch demo.md --html
+focus_matching_window var:window=reader

@@ -1,0 +1,642 @@
+"use strict";
+
+const $ = selector => document.querySelector(selector);
+const article = $("article");
+const chunks = [...article.children];
+const blocks = []; // Sparse, keyed by document-wide block ID.
+const mounted = new Set(), nearby = new Set([0]), pending = new Map();
+const selection = window.getSelection();
+const headings = [], anchors = new Map(), names = new Map();
+const totalBlocks = chunks.reduce((sum, section) => sum + +section.dataset.count, 0);
+let virtual = false, pendingG = false;
+
+function markRange(active) {
+  virtual = active;
+  for (const index of mounted) {
+    for (const block of chunks[index].children) {
+      const id = +block.dataset.id;
+      block.classList.toggle("in-range", active && id >= Math.min(anchor, current)
+                            && id <= Math.max(anchor, current));
+    }
+  }
+}
+let current = 0, mode = "", anchor, head, caret, notice;
+
+function blockOf(node) {
+  return (node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement)?.closest(".block");
+}
+
+function setCurrent(i, reveal = false) {
+  if (!blocks[i]) return;
+  blocks[current]?.classList.remove("active");
+  current = i;
+  blocks[i].classList.add("active");
+  if (reveal) blocks[i].scrollIntoView({block: "center"});
+}
+
+// Binary search the ordered placeholders without measuring the entire document.
+function firstWhere(items, test) {
+  let lo = 0, hi = items.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (test(items[mid])) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+function visibleBlock() {
+  const above = node => node.getBoundingClientRect().bottom > 90;
+  const chunk = chunks[firstWhere(chunks, above)];
+  return chunk?.children[firstWhere(chunk.children, above)];
+}
+
+function syncViewport() {
+  const rect = blocks[current]?.getBoundingClientRect();
+  if (rect && rect.bottom > 60 && rect.top < innerHeight - 50) return;
+  const block = visibleBlock();
+  if (block) {
+    caret = null;
+    setCurrent(+block.dataset.id);
+  }
+}
+
+// Chunks are prefetched well ahead of the viewport. Only a visible diagram
+// should start the worker or pay for SVG layout.
+const visibleDiagrams = new Set();
+const diagrams = new IntersectionObserver(entries => {
+  for (const {target, isIntersecting} of entries) {
+    if (isIntersecting && target.isConnected) visibleDiagrams.add(target);
+    else visibleDiagrams.delete(target);
+  }
+  renderNext();
+}, {rootMargin: "-60px 0px -50px"});
+let worker, rendering = false;
+function renderDiagram(source, theme) {
+  return new Promise((resolve, reject) => {
+    worker ??= new Worker("diagram-worker.js");
+    const stop = () => {
+      clearTimeout(timeout);
+      worker.terminate();
+      worker = null;
+      reject();
+    };
+    const timeout = setTimeout(stop, 10000);
+    worker.onerror = stop;
+    worker.onmessage = ({data}) => {
+      clearTimeout(timeout);
+      worker.onmessage = worker.onerror = null;
+      if (data) resolve(data);
+      else reject();
+    };
+    worker.postMessage({source, theme});
+  });
+}
+
+function showDiagram(pre, img) {
+  const code = pre.querySelector("code");
+  const previous = pre.querySelector("img");
+  if (previous) {
+    // Keep native selection endpoints intact across theme changes.
+    previous.src = img.src;
+    return;
+  }
+  const toggle = document.createElement("button");
+  toggle.type = "button";
+  toggle.onclick = () => {
+    code.hidden = !code.hidden;
+    pre.querySelector("img").hidden = !code.hidden;
+    toggle.setAttribute("aria-label", code.hidden ? "源码" : "图表");
+    progress();
+  };
+  toggle.setAttribute("aria-label", "源码");
+  pre.classList.add("diagram");
+  code.hidden = true;
+  pre.append(img, toggle);
+}
+
+async function renderNext() {
+  if (rendering) return;
+  const theme = document.documentElement.classList.contains("dark") ? "dark" : "default";
+  const pre = [...visibleDiagrams].find(el => el.dataset.theme !== theme);
+  if (!pre) return;
+  rendering = true;
+  const source = pre.querySelector("code").textContent;
+  try {
+    const svg = await renderDiagram(source, theme);
+    // Keep generated markup out of the reader DOM, including SVG links and styles.
+    const img = new Image();
+    img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+    img.alt = "Mermaid 图表";
+    img.dataset.literal = source;
+    img.draggable = false;
+    img.onclick = () => {
+      if (!selection.isCollapsed) return;
+      const range = document.createRange();
+      range.selectNode(img);
+      select(range);
+    };
+    await img.decode();
+    if (pre.isConnected) {
+      showDiagram(pre, img);
+      pre.dataset.theme = theme;
+      progress();
+    }
+  } catch {
+    // Syntax errors, unsupported types and timeouts leave readable source.
+    diagrams.unobserve(pre);
+    visibleDiagrams.delete(pre);
+    pre.classList.add("diagram-error");
+  } finally {
+    rendering = false;
+    renderNext();
+  }
+}
+
+function register(index) {
+  mounted.add(index);
+  for (const block of chunks[index].children) {
+    const id = +block.dataset.id;
+    blocks[id] = block;
+    block.classList.toggle("active", id === current);
+    const title = block.firstElementChild;
+    if (title?.matches("h1,h2,h3,h4,h5,h6")) {
+      const heading = headings[firstWhere(headings, h => h.i >= id)];
+      if (heading?.i === id) heading.button.textContent = title.textContent;
+    }
+  }
+  if (article.dataset.images === "on") {
+    for (const code of chunks[index].querySelectorAll('pre > code[class~="language-mermaid" i]')) {
+      diagrams.observe(code.parentElement);
+    }
+  }
+  if (virtual) markRange(true);
+}
+
+// A programmatic jump can share a pending request with the observer.
+// Keep its target until the caller of ensure() has focused and scrolled it.
+const navigating = new Set();
+function prune() {
+  for (const index of mounted) {
+    const chunk = chunks[index];
+    if (navigating.has(index) || nearby.has(index) || (inReader() && selection.containsNode(chunk, true)) ||
+        (mode && chunk.contains(blocks[current]))) continue;
+    if (chunk.contains(blocks[current])) {
+      caret = null;
+      CSS.highlights?.delete("caret");
+    }
+    chunk.style.height = chunk.getBoundingClientRect().height + "px";
+    for (const pre of chunk.querySelectorAll("pre")) {
+      diagrams.unobserve(pre);
+      visibleDiagrams.delete(pre);
+    }
+    for (const block of chunk.children) delete blocks[+block.dataset.id];
+    chunk.replaceChildren();
+    mounted.delete(index);
+  }
+}
+
+async function load(index) {
+  if (mounted.has(index)) return true;
+  if (pending.has(index)) return pending.get(index);
+  const request = (async () => {
+    try {
+      const response = await fetch("chunk/" + index);
+      if (!response.ok) throw Error();
+      const chunk = chunks[index];
+      chunk.innerHTML = await response.text();
+      chunk.style.height = "";
+      register(index);
+      progress();
+      return true;
+    } catch {
+      message("加载正文失败，请检查本地服务");
+      return false;
+    } finally {
+      pending.delete(index);
+    }
+  })();
+  pending.set(index, request);
+  return request;
+}
+
+async function ensure(id) {
+  const index = firstWhere(chunks, c => +c.dataset.start + +c.dataset.count > id);
+  if (id < 0 || index >= chunks.length) return false;
+  navigating.add(index);
+  try {
+    return !!blocks[id] || (await load(index) && !!blocks[id]);
+  } finally {
+    setTimeout(() => navigating.delete(index), 0);
+  }
+}
+
+function message(text) {
+  clearTimeout(notice);
+  $("#message").textContent = text;
+  notice = setTimeout(() => $("#message").textContent = "", 3000);
+}
+
+function theme(dark) {
+  document.documentElement.classList.toggle("dark", dark);
+  $("#theme").setAttribute("aria-pressed", dark);
+  renderNext();
+}
+theme(matchMedia("(prefers-color-scheme: dark)").matches);
+$("#theme").onclick = () => theme(!document.documentElement.classList.contains("dark"));
+
+function reset() {
+  if (virtual) markRange(false);
+  mode = "";
+  CSS.highlights?.delete("caret");
+  selection.removeAllRanges();
+  updateTools();
+}
+
+let navigation = 0;
+async function jump(i, remember = false) {
+  const token = ++navigation;
+  if (!blocks[i] && !await ensure(i)) return;
+  if (token !== navigation) return;
+  if (remember && i !== current) {
+    const from = blocks[current] ?? visibleBlock();
+    history.replaceState({block: from ? +from.dataset.id : current, offset: from?.getBoundingClientRect().top}, "");
+    const hash = names.get(i);
+    history.pushState({block: i}, "", hash ? "#" + encodeURIComponent(hash) : location.pathname);
+  }
+  reset();
+  caret = null;
+  setCurrent(i, true);
+}
+
+for (const button of $("#outline").children) {
+  const i = +button.dataset.id;
+  if (button.dataset.anchor) {
+    anchors.set(button.dataset.anchor, i);
+    names.set(i, button.dataset.anchor);
+  }
+  button.onclick = () => jump(i, true);
+  headings.push({i, button});
+}
+if (!headings.length) $("nav").hidden = true;
+
+history.scrollRestoration = "manual";
+article.addEventListener("click", event => {
+  const link = event.target.closest("a[data-target]");
+  if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  jump(+link.dataset.target, true);
+});
+async function restoreLocation(state) {
+  let id = state?.block;
+  if (id === undefined && location.hash) {
+    try { id = anchors.get(decodeURIComponent(location.hash.slice(1))); }
+    catch { return; }
+  }
+  if (id === undefined || !await ensure(id)) return;
+  await jump(id);
+  if (state?.offset != null && blocks[id]) {
+    scrollBy(0, blocks[id].getBoundingClientRect().top - state.offset);
+  }
+}
+addEventListener("popstate", event => restoreLocation(event.state));
+
+let activeHeading;
+function progress() {
+  const length = document.documentElement.scrollHeight - innerHeight;
+  $("#progress").value = length ? scrollY / length : 1;
+  const block = visibleBlock();
+  if (!block) return;
+  const i = firstWhere(headings, h => h.i > +block.dataset.id);
+  const active = headings[Math.max(0, i - 1)];
+  if (active !== activeHeading) {
+    activeHeading?.button.classList.remove("current");
+    active?.button.classList.add("current");
+    activeHeading = active;
+  }
+}
+
+register(0);
+const observer = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    const index = +entry.target.dataset.index;
+    if (entry.isIntersecting) {
+      nearby.add(index);
+      load(index).then(() => { if (!nearby.has(index)) prune(); });
+    } else nearby.delete(index);
+  }
+  prune();
+}, {rootMargin: "1200px 0px"});
+chunks.forEach((chunk, index) => {
+  chunk.dataset.index = index;
+  if (index) chunk.style.height = 64 * +chunk.dataset.count + "px";
+  observer.observe(chunk);
+});
+addEventListener("scroll", progress, {passive: true});
+addEventListener("resize", progress);
+progress();
+setCurrent(0);
+if (location.hash || history.state) restoreLocation(history.state);
+
+function inReader() {
+  return selection.rangeCount && !selection.isCollapsed &&
+    article.contains(selection.anchorNode) && article.contains(selection.focusNode);
+}
+
+function updateTools() {
+  scheduleSync();
+  const active = virtual || inReader();
+  $("#tools").hidden = !active;
+  $("#hint").hidden = active;
+  $("#mode").textContent = mode === "V" ? "按块选择" : "选择文字";
+}
+document.addEventListener("selectionchange", () => {
+  updateTools();
+  if (!mode && !inReader()) prune();
+});
+article.addEventListener("pointerdown", () => {
+  if (virtual) markRange(false);
+  mode = "";
+  caret = null;
+  CSS.highlights?.delete("caret");
+});
+article.addEventListener("pointerup", event => {
+  const block = blockOf(event.target);
+  if (block) setCurrent(Number(block.dataset.id));
+  if (selection.rangeCount && selection.isCollapsed && blockOf(selection.focusNode)) {
+    caret = selection.getRangeAt(0).cloneRange();
+  }
+});
+
+function select(range) {
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
+function startOf(block) {
+  const range = document.createRange();
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode()) && !node.textContent.trim()) {}
+  range.selectNodeContents(node ?? block);
+  range.collapse(true);
+  return range;
+}
+
+// Use browser caret movement for grapheme clusters, bidi text and wrapped lines.
+function moved(point, direction, unit) {
+  select(point.cloneRange());
+  selection.modify("move", direction, unit);
+  if (!selection.rangeCount || !blockOf(selection.focusNode)) return point;
+  return selection.getRangeAt(0).cloneRange();
+}
+
+function paint() {
+  const range = document.createRange();
+  if (mode === "V") {
+    // A DOM range across distant pages would pin every intervening group.
+    const far = !blocks[anchor] ||
+        Math.abs(+blocks[anchor].parentNode.dataset.index - +blocks[current].parentNode.dataset.index) > 1;
+    if (far) {
+      selection.removeAllRanges();
+      markRange(true);
+      blocks[current].scrollIntoView({block: "nearest"});
+      prune();
+      updateTools();
+      return;
+    }
+    if (virtual) markRange(false);
+    range.setStartBefore(blocks[Math.min(anchor, current)]);
+    range.setEndAfter(blocks[Math.max(anchor, current)]);
+    blocks[current].scrollIntoView({block: "nearest"});
+  } else {
+    const backward = head.compareBoundaryPoints(Range.START_TO_START, anchor) < 0;
+    const first = backward ? head : anchor;
+    const last = moved(backward ? anchor : head, "forward", "character");
+    range.setStart(first.startContainer, first.startOffset);
+    range.setEnd(last.startContainer, last.startOffset);
+    const rect = head.getBoundingClientRect();
+    if (rect.height && (rect.top < 75 || rect.bottom > innerHeight - 60)) {
+      scrollBy(0, rect.top - innerHeight / 2);
+    }
+  }
+  select(range);
+  updateTools();
+}
+
+function visual(key) {
+  if (mode === key) return reset();
+  CSS.highlights?.delete("caret");
+  if (virtual) markRange(false);
+  mode = key;
+  if (key === "V") {
+    anchor = current;
+  } else {
+    head = caret && blockOf(caret.startContainer) === blocks[current] ? caret : startOf(blocks[current]);
+    anchor = head.cloneRange();
+    if (!blocks[current].textContent.trim() || blocks[current].querySelector(".math-block, .diagram img:not([hidden])")) {
+      mode = "V";
+      anchor = current;
+    }
+  }
+  paint();
+}
+
+// Expand endpoints inside typeset math and replace rendered objects with
+// their original literals. innerText retains paragraphs and table boundaries.
+function selectedRange() {
+  const range = selection.getRangeAt(0).cloneRange();
+  const literal = node => (node.nodeType === 1 ? node : node.parentElement)?.closest("[data-literal]");
+  const start = literal(range.startContainer), end = literal(range.endContainer);
+  if (start) range.setStartBefore(start);
+  if (end) range.setEndAfter(end);
+  const first = blockOf(range.startContainer) ?? range.startContainer.children?.[range.startOffset];
+  const last = blockOf(range.endContainer) ?? range.endContainer.children?.[range.endOffset - 1];
+  if (!first?.matches(".block") || !last?.matches(".block")) return null;
+  // Distinguish repeated occurrences of the same text inside a paragraph.
+  function position(block, node, offset) {
+    if (!block.contains(node)) return null;
+    const prefix = document.createRange();
+    prefix.selectNodeContents(block);
+    prefix.setEnd(node, offset);
+    return prefix.toString().length;
+  }
+  const boundaries = [position(first, range.startContainer, range.startOffset),
+                      position(last, range.endContainer, range.endOffset)];
+  const data = {first: +first.dataset.id, last: +last.dataset.id, position: boundaries};
+  if (first !== last) {
+    const left = range.cloneRange(), right = range.cloneRange();
+    left.setEndAfter(first);
+    right.setStartBefore(last);
+    data.edges = [extractText(left), extractText(right)];
+    return data;
+  }
+  data.text = extractText(range);
+  return data.text ? data : null;
+}
+
+function extractText(range) {
+  const copy = document.createElement("div");
+  copy.className = "extract";
+  if (range.startContainer.parentElement?.closest("pre")?.contains(range.endContainer)) {
+    copy.classList.add("pre");
+  }
+  copy.append(range.cloneContents());
+  // A diagram and its source share a block. Ignore the hidden representation
+  // before replacing image literals with visible text.
+  copy.querySelectorAll("[hidden]").forEach(el => el.remove());
+  copy.querySelectorAll("[data-literal]").forEach(el => {
+    const plain = document.createElement("span");
+    plain.dataset.literal = "";
+    plain.textContent = el.dataset.literal;
+    el.replaceWith(plain);
+  });
+  document.body.append(copy);
+  const text = copy.innerText.replace(/^\n+|\n+$/g, "");
+  copy.remove();
+  return text;
+}
+
+const identifier = $("#identifier");
+let frame = 0, sequence = 0;
+function flushSelection() {
+  cancelAnimationFrame(frame);
+  frame = 0;
+  if (mode === "V") {
+    sync({first: Math.min(anchor, current), last: Math.max(anchor, current), position: "V"});
+  } else sync(inReader() ? selectedRange() : null);
+}
+function scheduleSync() {
+  if (!frame) frame = requestAnimationFrame(flushSelection);
+}
+
+async function sync(data, leaving = false) {
+  // A delayed mousemove must not revive a range cleared by Escape or pagehide.
+  sequence = Math.max(sequence + 1, Math.floor((performance.timeOrigin + performance.now()) * 1000));
+  const request = sequence;
+  try {
+    const body = JSON.stringify({sequence, selection: data});
+    if (new Blob([body]).size > 4 * 1024 * 1024) {
+      message("选区过大，请缩小范围");
+      return sync(null);
+    }
+    const response = await fetch("selection", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body, keepalive: leaving
+    });
+    if (!response.ok) throw Error();
+    const result = await response.json();
+    if (sequence !== request) return;
+    identifier.textContent = result.selection_id ?? identifier.dataset.session;
+    identifier.title = result.selection_id ? "复制当前选区 ID" : "复制会话 ID";
+    identifier.classList.toggle("live", !!result.selection_id);
+  } catch {
+    if (sequence !== request || leaving) return;
+    identifier.textContent = identifier.dataset.session;
+    identifier.classList.remove("live");
+    message("选区同步失败，请检查本地服务");
+  }
+}
+addEventListener("pagehide", () => {
+  cancelAnimationFrame(frame);
+  frame = 0;
+  sync(null, true);
+});
+addEventListener("pageshow", scheduleSync);
+// A tab switch to the calling tool may suspend animation frames.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && frame) flushSelection();
+});
+identifier.onmousedown = event => event.preventDefault();
+identifier.onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(identifier.textContent);
+    message("已复制 ID");
+  } catch {
+    message("无法访问剪贴板");
+  }
+};
+$("#tools").onmousedown = event => event.preventDefault();
+$("#cancel").onclick = reset;
+
+document.addEventListener("keydown", async event => {
+  if (virtual && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c") {
+    event.preventDefault();
+    const requested = identifier.textContent;
+    try {
+      const result = await (await fetch("selection")).json();
+      if (!result || result.selection_id !== requested || requested !== identifier.textContent) {
+        return message("选区已变化，请重新复制");
+      }
+      await navigator.clipboard.writeText(result.text);
+      message("已复制选区");
+    } catch { message("无法复制选区"); }
+    return;
+  }
+  if (!totalBlocks || event.ctrlKey || event.metaKey || event.altKey) return;
+  const key = ({ArrowLeft: "h", ArrowRight: "l", ArrowDown: "j", ArrowUp: "k"})[event.key] || event.key;
+  if (!mode && ["j", "k", "h", "l", "v", "V", "[", "]", "g", "G"].includes(key)) syncViewport();
+  const goStart = key === "g" && pendingG;
+  pendingG = key === "g" && !goStart;
+  if (!mode && key === "Backspace" && history.state) {
+    event.preventDefault();
+    history.back();
+    return;
+  }
+  if (mode !== "v" && (goStart || key === "G")) {
+    event.preventDefault();
+    const id = goStart ? 0 : totalBlocks - 1;
+    if (mode !== "V") return jump(id);
+    if (await ensure(id) && mode === "V") { setCurrent(id); paint(); }
+    return;
+  }
+  if (!blocks[current] && key !== "Escape") return;
+  if (key === "Escape") {
+    reset();
+  } else if (key === "v" || key === "V") {
+    event.preventDefault();
+    if (!event.repeat) visual(key);
+  } else if (mode && key === "o") {
+    if (mode === "V") {
+      const previous = anchor;
+      if (!blocks[previous] && !await ensure(previous)) return;
+      if (mode !== "V") return;
+      anchor = current;
+      setCurrent(previous);
+    } else {
+      [head, anchor] = [anchor, head];
+      caret = head;
+      setCurrent(+blockOf(head.startContainer).dataset.id);
+    }
+    paint();
+  } else if ((!mode && ["h", "l", "0", "$"].includes(key)) ||
+             (mode === "v" && ["h", "j", "k", "l", "0", "$"].includes(key))) {
+    event.preventDefault();
+    if (!mode) head = caret ?? startOf(blocks[current]);
+    const direction = ["h", "k", "0"].includes(key) ? "backward" : "forward";
+    const unit = "jk".includes(key) ? "line" : "0$".includes(key) ? "lineboundary" : "character";
+    head = moved(head, direction, unit);
+    if (key === "$") head = moved(head, "backward", "character");
+    caret = head;
+    const target = blockOf(head.startContainer);
+    if (target) setCurrent(+target.dataset.id);
+    if (mode) paint();
+    else {
+      const end = moved(head, "forward", "character");
+      const cursor = head.cloneRange();
+      cursor.setEnd(end.startContainer, end.startOffset);
+      CSS.highlights?.set("caret", new Highlight(cursor));
+      select(head.cloneRange());
+    }
+  } else if (key === "j" || key === "k") {
+    event.preventDefault();
+    const next = current + (key === "j" ? 1 : -1);
+    if (mode === "V") {
+      if (!blocks[next] && !await ensure(next)) return;
+      if (mode === "V") { setCurrent(next); paint(); }
+    } else jump(next);
+  } else if (!mode && (key === "]" || key === "[")) {
+    const target = key === "]" ? headings.find(h => h.i > current) : headings.findLast(h => h.i < current);
+    if (target) jump(target.i, true);
+  }
+});

@@ -1,0 +1,462 @@
+//! Only the embedded frontend and this document's chunks are reachable.
+use crate::{
+    STOP,
+    document::{Index, alt_text},
+    math, picture,
+    session::{self, Session, Span},
+};
+use anyhow::Result;
+use pulldown_cmark::{Event, Tag, TagEnd, html};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    fmt::Write as _,
+    io::{Read, Write},
+    process::{Command, Stdio},
+    sync::{Arc, atomic::Ordering},
+    thread,
+    time::Duration,
+};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+pub fn external(href: &str) -> bool {
+    ["https://", "http://", "mailto:"]
+        .iter()
+        .any(|prefix| href.starts_with(prefix))
+}
+fn link(doc: &Index, href: &str) -> String {
+    let url = esc(href);
+    if let Some(i) = doc.resolve(href) {
+        format!("<a href=\"{url}\" data-target=\"{i}\">")
+    } else if external(href) {
+        format!("<a href=\"{url}\" target=\"_blank\" rel=\"noreferrer\">")
+    } else {
+        format!("<a title=\"{url}\" aria-disabled=\"true\">")
+    }
+}
+fn image(state: &Session, images: bool, src: &str, alt: &str) -> String {
+    let literal = esc(&format!("![{alt}]({src})"));
+    let label = esc(if alt.is_empty() { src } else { alt });
+    if images && let Some(mut img) = picture::local(&state.base, src) {
+        if img.width() > 2048 || img.height() > 2048 {
+            img = img.thumbnail(2048, 2048)
+        }
+        if let Some(data) = picture::encode(&img) {
+            return format!(
+                "<img data-literal=\"{literal}\" alt=\"{label}\" src=\"data:image/png;base64,{data}\">"
+            );
+        }
+    }
+    format!("<span data-literal=\"{literal}\">[图片 · {label}]</span>")
+}
+fn formula(tex: &str, block: bool) -> String {
+    let kind = if block { "block" } else { "inline" };
+    let raw = esc(tex);
+    let inner = math::mathml(tex, block)
+        .map(|s| s.replace(" style=\"", " data-layout=\""))
+        .unwrap_or_else(|| format!("<code>{raw}</code>"));
+    format!("<span class=\"formula math-{kind}\" data-literal=\"{raw}\">{inner}</span>")
+}
+fn fragment(state: &Session, images: bool, chunk: usize) -> String {
+    let mut out = String::new();
+    for i in state.doc.range(chunk) {
+        let mut events = state.doc.events(i).into_iter();
+        let mut safe = vec![];
+        while let Some(e) = events.next() {
+            // Source HTML never becomes markup. All links and images use
+            // the reader's own allowlist instead of default HTML rendering.
+            let item = match e {
+                Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
+                Event::Start(Tag::HtmlBlock) => Event::Html("<pre>".into()),
+                Event::End(TagEnd::HtmlBlock) => Event::Html("</pre>".into()),
+                Event::Start(Tag::Image { dest_url, .. }) => Event::InlineHtml(
+                    image(state, images, &dest_url, &alt_text(&mut events)).into(),
+                ),
+                Event::Start(Tag::Link { dest_url, .. }) => {
+                    Event::InlineHtml(link(&state.doc, &dest_url).into())
+                }
+                Event::End(TagEnd::Link) => Event::InlineHtml("</a>".into()),
+                Event::InlineMath(t) => Event::InlineHtml(formula(&t, false).into()),
+                Event::DisplayMath(t) => Event::Html(formula(&t, true).into()),
+                e => e,
+            };
+            safe.push(item);
+        }
+        let mut body = String::new();
+        html::push_html(&mut body, safe.into_iter());
+        if state.doc.blocks[i].0 == "table" {
+            body = body.replace(" style=\"text-align: ", " class=\"align-");
+        }
+        write!(
+            out,
+            "<div class=\"block\" data-id=\"{i}\" data-line=\"{}\">{}</div>",
+            state.doc.blocks[i].1 + 1,
+            body.trim()
+        )
+        .unwrap();
+    }
+    out
+}
+fn page(state: &Session, images: bool) -> String {
+    let doc = &state.doc;
+    let mut outline = String::new();
+    let names = doc
+        .anchors
+        .iter()
+        .map(|(k, v)| (*v, k))
+        .collect::<std::collections::HashMap<_, _>>();
+    for (i, tag, name) in &doc.headings {
+        let class = if tag == "h1" { "" } else { "sub" };
+        write!(
+            outline,
+            "<button data-id=\"{i}\" data-anchor=\"{}\" class=\"{class}\">{}</button>",
+            esc(names[i]),
+            esc(name)
+        )
+        .unwrap();
+    }
+    let mut sections = String::new();
+    for (n, start) in doc.starts.iter().enumerate() {
+        write!(
+            sections,
+            "<section data-start=\"{start}\" data-count=\"{}\">",
+            doc.range(n).len()
+        )
+        .unwrap();
+        if n == 0 {
+            sections.push_str(&fragment(state, images, 0));
+        }
+        sections.push_str("</section>");
+    }
+    let title = esc(&state.path.file_name().unwrap_or_default().to_string_lossy());
+    let (header, tail) = include_str!("web/reader.html")
+        .split_once("{{body}}")
+        .unwrap();
+    let (header, nav) = header.split_once("{{outline}}").unwrap();
+    header
+        .replace("{{session}}", &state.sid)
+        .replace("{{title}}", &title)
+        + &outline
+        + &nav.replace("{{images}}", if images { "on" } else { "off" })
+        + &sections
+        + tail
+}
+
+#[derive(Deserialize, PartialEq, Clone)]
+pub struct BrowserRange {
+    first: usize,
+    last: usize,
+    text: Option<String>,
+    edges: Option<[String; 2]>,
+    position: Option<Value>,
+}
+#[derive(Deserialize)]
+struct Update {
+    sequence: u64,
+    selection: Option<BrowserRange>,
+}
+fn literal(doc: &Index, i: usize) -> String {
+    let mut out = String::new();
+    let mut events = doc.events(i).into_iter();
+    while let Some(e) = events.next() {
+        match e {
+            Event::Text(s)
+            | Event::Code(s)
+            | Event::InlineHtml(s)
+            | Event::Html(s)
+            | Event::InlineMath(s)
+            | Event::DisplayMath(s) => out.push_str(&s),
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                write!(out, "![{}]({dest_url})", alt_text(&mut events)).unwrap()
+            }
+            Event::SoftBreak => out.push(' '),
+            Event::End(TagEnd::TableCell) => out.push('\t'),
+            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
+                if out.ends_with('\t') {
+                    out.pop();
+                }
+                out.push('\n');
+            }
+            Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::Heading(_))
+                if !out.ends_with('\n') =>
+            {
+                out.push('\n')
+            }
+            Event::HardBreak => out.push('\n'),
+            _ => {}
+        }
+    }
+    out.trim_matches('\n').into()
+}
+pub fn extract(doc: &Index, r: BrowserRange) -> Option<(String, usize, usize)> {
+    let (first, last) = (r.first, r.last);
+    if let Some(text) = r.text {
+        return Some((text, first, last));
+    }
+    let mut parts = vec![];
+    let mut a = first;
+    let mut b = last + 1;
+    if let Some([ref left, _]) = r.edges {
+        parts.push(left.clone());
+        a += 1;
+        b -= 1;
+    }
+    if a < b {
+        if let Some(text) = doc.prose(a, b) {
+            parts.push(text)
+        } else {
+            parts.extend((a..b).map(|i| literal(doc, i)))
+        }
+    }
+    if let Some([_, right]) = r.edges {
+        parts.push(right);
+    }
+    parts.retain(|s| !s.is_empty());
+    (!parts.is_empty()).then(|| (parts.join("\n\n"), first, last))
+}
+fn reply(req: Request, code: u16, mime: &str, body: String) {
+    send(
+        req,
+        mime,
+        Response::from_string(body).with_status_code(code),
+    )
+}
+fn send(req: Request, mime: &str, mut resp: Response<impl Read>) {
+    for (k, v) in [
+        ("Content-Type", mime),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "no-referrer"),
+        ("X-Content-Type-Options", "nosniff"),
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    ] {
+        resp.add_header(Header::from_bytes(k, v).unwrap());
+    }
+    let _ = req.respond(resp);
+}
+const JSON: &str = "application/json; charset=utf-8";
+const HTML: &str = "text/html; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
+struct Reader {
+    state: Arc<Session>,
+    host: String,
+    prefix: String,
+    initial: String,
+    images: bool,
+}
+impl Reader {
+    fn handle(&self, mut req: Request) {
+        let fail = |r, code| reply(r, code, JSON, "null".into());
+        let header = |name| {
+            req.headers()
+                .iter()
+                .find(|h| h.field.equiv(name))
+                .map_or("", |h| h.value.as_str())
+        };
+        let Some(path) = req.url().strip_prefix(&self.prefix) else {
+            return fail(req, 404);
+        };
+        if header("Host") != self.host {
+            return fail(req, 404);
+        }
+        let state = &self.state;
+        if req.method() == &Method::Post {
+            if path != "selection"
+                || header("Origin") != format!("http://{}", self.host)
+                || header("Content-Type").split(';').next() != Some("application/json")
+            {
+                return fail(req, 403);
+            }
+            const MAX: usize = 4 * 1024 * 1024;
+            if !matches!(req.body_length(), Some(1..=MAX)) {
+                return fail(req, 413);
+            }
+            let mut bytes = Vec::new();
+            if req
+                .as_reader()
+                .take(MAX as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() > MAX
+            {
+                return fail(req, 400);
+            }
+            let Ok(data) = serde_json::from_slice::<Update>(&bytes) else {
+                return fail(req, 400);
+            };
+            if let Some(r) = &data.selection
+                && (r.first > r.last
+                    || r.last >= state.doc.len()
+                    || r.text.as_ref().is_some_and(String::is_empty)
+                    || r.edges.is_some() && (r.first == r.last || r.text.is_some()))
+            {
+                return fail(req, 400);
+            }
+            let id = state.update(data.selection.map(Span::Web), Some(data.sequence));
+            return reply(req, 200, JSON, json!({"selection_id":id}).to_string());
+        }
+        if req.method() != &Method::Get {
+            return fail(req, 405);
+        }
+        let (mime, data) = match path {
+            "" => (HTML, self.initial.clone()),
+            "reader.js" => (JS, include_str!("web/reader.js").to_owned()),
+            "diagram-worker.js" if self.images => {
+                (JS, include_str!("web/diagram-worker.js").to_owned())
+            }
+            "mermaid.min.js" if self.images => {
+                let data = include_bytes!("web/vendor/mermaid.min.js.gz");
+                let resp = Response::from_data(data.as_slice())
+                    .with_header(Header::from_bytes("Content-Encoding", "gzip").unwrap());
+                return send(req, JS, resp);
+            }
+            "reader.css" => (
+                "text/css; charset=utf-8",
+                include_str!("web/reader.css").to_owned(),
+            ),
+            "selection" => (
+                JSON,
+                state.read(None, false).unwrap_or(Value::Null).to_string(),
+            ),
+            _ => {
+                let Some(i) = path
+                    .strip_prefix("chunk/")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .filter(|i| *i < state.doc.starts.len())
+                else {
+                    return fail(req, 404);
+                };
+                (HTML, fragment(state, self.images, i))
+            }
+        };
+        reply(req, 200, mime, data)
+    }
+}
+
+pub fn serve(state: Arc<Session>, images: bool, open: bool) -> Result<()> {
+    let server = Arc::new(Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?);
+    let host = server.server_addr().to_string();
+    let prefix = format!("/{}/", session::random(24));
+    let url = format!("http://{host}{prefix}");
+    let reader = Arc::new(Reader {
+        initial: page(&state, images),
+        state,
+        host,
+        prefix,
+        images,
+    });
+    println!("{url}");
+    std::io::stdout().flush()?;
+    if open {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        match Command::new(opener).arg(&url).stdin(Stdio::null()).spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || child.wait());
+            }
+            Err(e) => eprintln!("mdr: {opener}: {e}"),
+        }
+    }
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !STOP.load(Ordering::Relaxed) {
+                    match server.recv_timeout(Duration::from_millis(150)) {
+                        Ok(Some(req)) => reader.handle(req),
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample(raw: &str) -> Session {
+        Session::new(
+            Index::build(raw.into(), 2),
+            "doc.md".into(),
+            ".".into(),
+            "html",
+        )
+    }
+    #[test]
+    fn chunks() {
+        let s = sample("# One\n\nparagraph\n\n# Two\n\n$x_1$\n\nlast");
+        let initial = page(&s, false);
+        assert!(initial.contains(">Two</button>"));
+        assert!(!initial.contains("<math"));
+        assert!(!initial.contains(">last<"));
+        let part = fragment(&s, false, 1);
+        assert!(part.contains("data-id=\"3\" data-line=\"7\""));
+        assert!(part.contains("<msub>"));
+    }
+    #[test]
+    fn html_as_text() {
+        let s = sample(
+            "<script>alert(1)</script>\n\n[bad](javascript:alert) ![remote](https://example.org/pic)",
+        );
+        let body = fragment(&s, true, 0);
+        assert!(body.contains("&lt;script&gt;"));
+        assert!(!body.contains("<script>"));
+        assert!(!body.contains("href=\"javascript"));
+        assert!(!body.contains("<img "));
+    }
+    #[test]
+    fn local_images() {
+        let s = sample("![waves](waves.png)");
+        assert!(fragment(&s, true, 0).contains("data:image/png;base64,"));
+        assert!(!fragment(&s, false, 0).contains("<img "));
+    }
+    #[test]
+    fn bad_math() {
+        let s = sample(r"$$\frac{x}$$");
+        assert!(fragment(&s, false, 0).contains(r"<code>$$\frac{x}$$</code>"));
+    }
+    #[test]
+    fn table() {
+        let s = sample("|名|值|\n|---|--:|\n|中|$x^2$|");
+        let part = fragment(&s, false, 0);
+        assert!(part.contains("class=\"align-right\""));
+        assert!(!part.contains(" style="));
+        assert_eq!(literal(&s.doc, 0), "名\t值\n中\t$x^2$");
+    }
+    #[test]
+    fn partial_selection() {
+        let s = sample("alpha\n\n# Two\n\n$x^2$\n\n![pic](a.png)\n\nomega");
+        let range =
+            serde_json::from_value(json!({"first":0,"last":4,"edges":["pha","om"]})).unwrap();
+        let id = s.update(Some(Span::Web(range)), Some(1)).unwrap();
+        assert_eq!(
+            s.read(Some(&id), false).unwrap()["text"],
+            "pha\n\nTwo\n\n$x^2$\n\n![pic](a.png)\n\nom"
+        );
+    }
+    #[test]
+    fn stale_message() {
+        let s = sample("abc");
+        let range =
+            Span::Web(serde_json::from_value(json!({"first":0,"last":0,"text":"a"})).unwrap());
+        let id = s.update(Some(range.clone()), Some(10)).unwrap();
+        s.update(None, Some(12));
+        assert!(s.update(Some(range), Some(11)).is_none());
+        assert!(s.read(Some(&id), false).is_none());
+        assert!(s.read(None, false).is_none());
+    }
+}
