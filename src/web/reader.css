@@ -77,9 +77,11 @@ article blockquote { border-left: 3px solid var(--accent); margin: 1.7em 0; padd
 article img { max-width: 100%; display: block; margin: 1.75em auto; border-radius: 7px }
 article p:has(> img:first-child + em:last-child) { text-align: center; color: var(--muted); font-size: .88em }
 article p:has(> img:first-child + em:last-child) img { margin-bottom: .55em }
-article table { border-collapse: collapse; width: 100%; font-size: .94em }
-th, td { padding: .48em 1em; text-align: left; border-bottom: 1px solid var(--rule) }
-th { background: var(--detail); font: 600 .95em system-ui, sans-serif; padding-block: .85em }
+article table { border-collapse: collapse; width: 100%; font-size: .94em; overflow-wrap: normal }
+th, td { padding: .48em 1em; text-align: left; border-bottom: 1px solid var(--rule); min-width: 4.5em }
+th { background: var(--detail); font: 600 .95em system-ui, sans-serif; padding-block: .85em;
+  word-break: keep-all }
+td .math-inline, th .math-inline { white-space: nowrap }
 .align-center { text-align: center }
 .align-right { text-align: right }
 .block:has(table) { overflow-x: auto }

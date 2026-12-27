@@ -189,6 +189,26 @@ def check():
             assert page.locator(".block").count() <= 128
             assert not errors, errors
             page.close()
+        table = long_doc.with_name("table.md")
+        table.write_text("| 名称 | 说明 | 数量 | 编号 | 公式 | 排名 |\n"
+                         "| :-- | :--: | --: | -- | -- | -- |\n"
+                         "| 示例 | 前<br>后 | 326 | ABCDEFGHIJKLMNOP | $x^2$ | 1 |")
+        with reader(table) as (table_url, sid):
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(table_url)
+            assert page.locator("table td.align-center br").count() == 1
+            assert page.locator("td.align-right").inner_text() == "326"
+            assert page.locator("td math").count() == 1
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+            assert page.locator(".block").evaluate("el => el.scrollWidth > el.clientWidth")
+            assert page.locator("td.align-right").evaluate("""el => {
+                const r = new Range();
+                r.selectNodeContents(el);
+                return r.getClientRects().length === 1;
+            }""")
+            keys("V")
+            assert wait("326")["text"] == "名称\t说明\t数量\t编号\t公式\t排名\n示例\t前\n后\t326\tABCDEFGHIJKLMNOP\t$x^2$\t1"
+            page.close()
         charts = long_doc.with_name("charts.md")
         charts.write_text("intro\n\n" * 130 + """```mermaid
 invalid graph

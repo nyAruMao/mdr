@@ -1,4 +1,6 @@
 //! Block-local terminal layout. Positions use display cells, never UTF-8 offsets.
+mod table;
+
 use crate::{
     document::alt_text,
     math,
@@ -6,7 +8,7 @@ use crate::{
     session::Session,
     web::external,
 };
-use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
+use pulldown_cmark::{Event, Tag, TagEnd};
 use std::{
     fmt::Write,
     io::{self, Write as IoWrite},
@@ -61,17 +63,19 @@ struct Style {
     attrs: u8,
     link: Option<Arc<str>>,
 }
+#[derive(Clone)]
 struct Run {
     style: Style,
     text: String,
 }
+#[derive(Clone)]
 pub struct Graphic {
     pub image: Arc<Picture>,
     pub offset: usize,
     pub indent: usize,
     pub label: Arc<str>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Row {
     runs: Vec<Run>,
     pub width: usize,
@@ -259,92 +263,34 @@ impl Lines {
         }
         self.style.attrs = old;
     }
-    fn table(&mut self, align: &[Alignment], events: &mut impl Iterator<Item = Event<'static>>) {
-        let mut rows = vec![];
-        let mut row = vec![];
-        let mut cell = String::new();
-        for e in events {
-            match e {
-                Event::End(TagEnd::Table) => break,
-                Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
-                    rows.push(std::mem::take(&mut row))
-                }
-                Event::End(TagEnd::TableCell) => row.push(std::mem::take(&mut cell)),
-                Event::Text(t) | Event::Code(t) | Event::InlineHtml(t) => cell.push_str(&clean(&t)),
-                Event::InlineMath(t) => cell.push_str(&clean(
-                    &math::unicode(&t, None).unwrap_or_else(|| t.to_string()),
-                )),
-                _ => {}
-            }
-        }
-        let mut sizes = vec![2; align.len()];
-        for row in &rows {
-            for (n, c) in sizes.iter_mut().zip(row) {
-                *n = (*n).max(c.width());
-            }
-        }
-        let avail = self
-            .cfg
-            .width
-            .saturating_sub(3 * align.len().saturating_sub(1));
-        let mut remaining = avail;
-        let mut order = (0..sizes.len()).collect::<Vec<_>>();
-        order.sort_by_key(|i| sizes[*i]);
-        for (i, j) in order.into_iter().enumerate() {
-            sizes[j] = sizes[j].min((remaining / (align.len() - i)).max(2));
-            remaining = remaining.saturating_sub(sizes[j]);
-        }
-        for (n, row) in rows.iter().enumerate() {
-            let mut cells = row.iter().map(String::as_str).collect::<Vec<_>>();
-            loop {
-                let mut parts = vec![];
-                for ((s, w), a) in cells.iter_mut().zip(&sizes).zip(align) {
-                    let mut part = truncate(s, *w);
-                    if part.is_empty() && !s.is_empty() {
-                        // A single cluster can be wider than a narrow column.
-                        part = s.graphemes(true).next().unwrap();
-                    }
-                    parts.push(math::padded(part, *w, *a));
-                    *s = &s[part.len()..];
-                }
-                self.text(&parts.join(" │ "));
-                self.newline();
-                if cells.iter().all(|s| s.is_empty()) {
-                    break;
-                }
-            }
-            if n == 0 {
-                self.text(
-                    &sizes
-                        .iter()
-                        .map(|w| "─".repeat(*w))
-                        .collect::<Vec<_>>()
-                        .join("─┼─"),
-                );
-                self.newline();
-            }
-        }
-    }
 }
 
 pub fn render(s: &Session, i: usize, cfg: Config) -> Vec<Row> {
+    render_events(s, s.doc.events(i), cfg, false)
+}
+
+fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell: bool) -> Vec<Row> {
     let mut lines = Lines {
         cfg,
         rows: vec![],
         current: Row::default(),
         style: Style::default(),
     };
-    let mut events = s.doc.events(i).into_iter();
+    let mut events = events.into_iter();
     let mut lists = Vec::<Option<u64>>::new();
     let mut quotes = 0;
     let mut code = false;
     let mut stack = vec![];
     while let Some(e) = events.next() {
         match e {
-            Event::Start(Tag::Table(a)) => lines.table(&a, &mut events),
+            Event::Start(Tag::Table(a)) => table::render(s, &mut lines, &a, &mut events),
             Event::Start(Tag::Image { dest_url, .. }) => {
                 let alt = clean(&alt_text(&mut events));
                 let src = clean(&dest_url);
+                if in_cell {
+                    lines.text(&format!("![{alt}]({src})"));
+                    continue;
+                }
                 lines.flush();
                 if cfg.images
                     && let Some(pic) =
@@ -537,7 +483,22 @@ impl Selection {
                     continue;
                 }
             }
-            let rows = render(s, i, self.cfg);
+            // A complete table is a logical grid, independent of the viewport.
+            // Partial selections still use the exact cells highlighted on screen.
+            let table_from_start = s.doc.blocks[i].0 == "table"
+                && (i > self.a.block || (self.a.row == 0 && self.a.col == 0));
+            let rows = std::cell::LazyCell::new(|| render(s, i, self.cfg));
+            if table_from_start
+                && (i < self.b.block
+                    || (self.b.row >= rows.len() - 1
+                        && (self.linewise || self.b.col >= rows.last()?.snap(usize::MAX))))
+            {
+                first.get_or_insert(i);
+                last = i;
+                parts.push(s.doc.literal(i));
+                i += 1;
+                continue;
+            }
             let mut text = String::new();
             for (row, line) in rows.iter().enumerate() {
                 let p = Point {

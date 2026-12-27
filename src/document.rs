@@ -4,6 +4,7 @@ use pulldown_cmark::{BrokenLink, TagEnd};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 type Heading = (usize, String, String);
@@ -281,6 +282,41 @@ impl Index {
             .copied()
     }
 
+    // Formatted text without layout padding. Tables use tab-separated cells.
+    pub fn literal(&self, i: usize) -> String {
+        let mut out = String::new();
+        let mut events = self.events(i).into_iter();
+        while let Some(e) = events.next() {
+            match e {
+                Event::Text(s)
+                | Event::Code(s)
+                | Event::InlineHtml(s)
+                | Event::Html(s)
+                | Event::InlineMath(s)
+                | Event::DisplayMath(s) => out.push_str(&s),
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    write!(out, "![{}]({dest_url})", alt_text(&mut events)).unwrap()
+                }
+                Event::SoftBreak => out.push(' '),
+                Event::End(TagEnd::TableCell) => out.push('\t'),
+                Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
+                    if out.ends_with('\t') {
+                        out.pop();
+                    }
+                    out.push('\n');
+                }
+                Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::Heading(_))
+                    if !out.ends_with('\n') =>
+                {
+                    out.push('\n')
+                }
+                Event::HardBreak => out.push('\n'),
+                _ => {}
+            }
+        }
+        out.trim_matches('\n').into()
+    }
+
     // Each view uses the same parser and block boundaries. Link definitions
     // are document-wide even if only one block is being rendered.
     pub fn events(&self, id: usize) -> Vec<Event<'static>> {
@@ -307,7 +343,23 @@ impl Index {
             Some(lookup),
         );
         let mut out = Vec::new();
+        let mut in_cell = false;
         for event in stream {
+            match &event {
+                Event::Start(Tag::TableCell) => in_cell = true,
+                Event::End(TagEnd::TableCell) => in_cell = false,
+                Event::InlineHtml(tag)
+                    if in_cell
+                        && matches!(
+                            tag.to_ascii_lowercase().as_str(),
+                            "<br>" | "<br/>" | "<br />"
+                        ) =>
+                {
+                    out.push(Event::HardBreak);
+                    continue;
+                }
+                _ => {}
+            }
             match event {
                 Event::Text(s) if !math.is_empty() && s.contains(MARK) => {
                     for (i, t) in s.split(MARK).enumerate() {
@@ -333,7 +385,8 @@ impl Index {
         let blocks = self.blocks.get(first..stop)?;
         let src = &self.text[self.byte(blocks.first()?.1)..self.byte(blocks.last()?.2)];
 
-        if src.contains(['$', '\\', '<', '~', '\t'])
+        if blocks.iter().any(|b| b.0 == "table")
+            || src.contains(['$', '\\', '<', '~', '\t'])
             || src.contains("{#")
             || (!self.references.is_empty() && src.contains('['))
         {

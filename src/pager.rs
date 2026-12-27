@@ -621,6 +621,27 @@ mod tests {
     }
 
     #[test]
+    fn complete_table_selection_survives_narrow_layout_and_cross_block_reads() {
+        let table = "|名称|数量|备注|地址|\n|--|--|--|--|\n|**茶**|32|$x^2$|[目标](#end)|";
+        let expected = "名称\t数量\t备注\t地址\n茶\t32\t$x^2$\t目标";
+        let s = reader(table);
+        for width in [6, 15, 80] {
+            let mut p = Pager::new(&s, Config { width, ..CFG });
+            keys(&mut p, "VG");
+            let selected = s.read(None, true).unwrap();
+            assert_eq!(selected["text"], expected);
+            assert_eq!(selected["markdown"], table);
+        }
+        let s = reader(&format!("start\n\n{table}\n\n# end"));
+        let mut p = Pager::new(&s, CFG);
+        keys(&mut p, "VG");
+        assert_eq!(
+            s.read(None, false).unwrap()["text"],
+            format!("start\n\n{expected}\n\nend")
+        );
+    }
+
+    #[test]
     fn keyboard_grapheme_selection() {
         let s = reader("**你👩‍💻好** [link](https://example.org)");
         let mut p = Pager::new(&s, CFG);

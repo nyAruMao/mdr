@@ -162,39 +162,6 @@ struct Update {
     sequence: u64,
     selection: Option<BrowserRange>,
 }
-fn literal(doc: &Index, i: usize) -> String {
-    let mut out = String::new();
-    let mut events = doc.events(i).into_iter();
-    while let Some(e) = events.next() {
-        match e {
-            Event::Text(s)
-            | Event::Code(s)
-            | Event::InlineHtml(s)
-            | Event::Html(s)
-            | Event::InlineMath(s)
-            | Event::DisplayMath(s) => out.push_str(&s),
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                write!(out, "![{}]({dest_url})", alt_text(&mut events)).unwrap()
-            }
-            Event::SoftBreak => out.push(' '),
-            Event::End(TagEnd::TableCell) => out.push('\t'),
-            Event::End(TagEnd::TableRow | TagEnd::TableHead) => {
-                if out.ends_with('\t') {
-                    out.pop();
-                }
-                out.push('\n');
-            }
-            Event::End(TagEnd::Item | TagEnd::Paragraph | TagEnd::Heading(_))
-                if !out.ends_with('\n') =>
-            {
-                out.push('\n')
-            }
-            Event::HardBreak => out.push('\n'),
-            _ => {}
-        }
-    }
-    out.trim_matches('\n').into()
-}
 pub fn extract(doc: &Index, r: BrowserRange) -> Option<(String, usize, usize)> {
     let (first, last) = (r.first, r.last);
     if let Some(text) = r.text {
@@ -212,7 +179,7 @@ pub fn extract(doc: &Index, r: BrowserRange) -> Option<(String, usize, usize)> {
         if let Some(text) = doc.prose(a, b) {
             parts.push(text)
         } else {
-            parts.extend((a..b).map(|i| literal(doc, i)))
+            parts.extend((a..b).map(|i| doc.literal(i)))
         }
     }
     if let Some([_, right]) = r.edges {
@@ -435,7 +402,7 @@ mod tests {
         let part = fragment(&s, false, 0);
         assert!(part.contains("class=\"align-right\""));
         assert!(!part.contains(" style="));
-        assert_eq!(literal(&s.doc, 0), "名\t值\n中\t$x^2$");
+        assert_eq!(s.doc.literal(0), "名\t值\n中\t$x^2$");
     }
     #[test]
     fn partial_selection() {

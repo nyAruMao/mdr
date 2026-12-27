@@ -105,6 +105,24 @@ def check(temp):
             assert "你👩‍💻".encode() in monitor.first
             frame(b"l")
             assert "你👩‍💻好".encode() in monitor()
+    path = Path(temp) / "table.md"
+    table = ("| 名称 | 数量 | 说明 |\n| :-- | --: | :-- |\n"
+             "| [跳转](#end) | 326 | **开发** 👩‍💻 $x^2$ |\n"
+             "| 终点 | | hello world |")
+    path.write_text(table + "\n\n## 到达 {#end}\n")
+    with reader(path, "--images", "off") as frame:
+        frame(mouse(0, 2, 3) + mouse(0, 2, 3, True))
+        frame(b"V")
+        assert query("--selection")["text"] == "到达"
+        frame(b"\033")
+        frame(b"\x7f")
+        frame(b"ggVjjj")
+        item = query("--selection", "--context")
+        assert item["markdown"] == table, item
+        assert item["text"] == "名称\t数量\t说明\n跳转\t326\t开发 👩‍💻 $x^2$\n终点\t\thello world", item
+        frame(b"\033")
+        frame(mouse(0, 9, 3) + mouse(32, 11, 3) + mouse(0, 11, 3, True))
+        assert query("--selection")["text"] == "326"
     with reader(ROOT / "demo.md", "--images", "kitty") as frame:
         assert b"\033_Ga=t" in frame(b"G")
     assert not query("--sessions")

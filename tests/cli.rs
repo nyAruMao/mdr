@@ -25,6 +25,15 @@ fn markdown() {
     assert_eq!(plain("> hello\n> world"), "│ hello\n│ world\n");
 }
 #[test]
+fn table_literals_and_links() {
+    let input =
+        "|link|description|\n|---|---|\n|[web](https://example.org)|![图](offline.png) $x^2$|";
+    let out = plain(input);
+    assert!(out.contains("web (https://example.org)"));
+    assert!(out.contains("![图](offline.png) x²"));
+    assert!(!out.contains('\x1b'));
+}
+#[test]
 fn controls() {
     assert_eq!(plain("hello \x1b[31mred"), "hello [31mred\n");
     assert!(!plain("$\\bad\x1b[2J$ ![](%1B%5B2J)").contains('\x1b'));
