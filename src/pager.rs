@@ -212,19 +212,21 @@ impl Pager {
         {
             dest = q
         }
-        while let Some(pic) = &self.row(dest).graphic {
+        if let Some(pic) = &self.row(dest).graphic {
             let start = dest.row - pic.offset;
             let end = start + pic.image.rows - 1;
             dest.row = if down { end } else { start };
-            let Some(q) = self.next(dest, down) else {
-                dest.row = start;
-                break;
-            };
-            dest = q;
-            if self.row(q).blank()
-                && let Some(r) = self.next(q, down)
-            {
-                dest = r;
+            // Stop on the far edge at EOF or between adjacent pictures.
+            // follow() can then reveal the whole image without skipping a gallery.
+            if let Some(mut after) = self.next(dest, down) {
+                if self.row(after).blank()
+                    && let Some(next) = self.next(after, down)
+                {
+                    after = next;
+                }
+                if self.row(after).graphic.is_none() {
+                    dest = after;
+                }
             }
         }
         self.move_to(dest);
@@ -558,10 +560,12 @@ impl Pager {
                 if up {
                     self.drag = None;
                 }
-                if p != start || self.anchor.is_some() {
+                // A drag across a graphic or a wide glyph can stay on the
+                // same logical cell. Do not treat the release as a link click.
+                if !up || p != start || self.anchor.is_some() {
                     self.anchor = Some((start, false));
                 } else if up
-                    && let Some(href) = self.row(p).link(x)
+                    && let Some(href) = self.row(p).screen_link(x)
                     && (href.starts_with('#')
                         || links::external(&href)
                         || links::relative(&href).is_some())
@@ -608,30 +612,29 @@ impl Pager {
             self.draw_heading(y, side, &mut text);
             if let Some(&p) = positions.get(y) {
                 let line = self.row(p);
-                if let Some(g) = &line.graphic {
-                    if g.offset == 0 || y == 0 {
-                        let start = Point {
-                            row: p.row - g.offset,
-                            ..p
-                        };
-                        let id = old.remove(&start).unwrap_or_else(|| {
-                            let mut bytes = [0; 4];
-                            getrandom::fill(&mut bytes).expect("OS randomness");
-                            let n = u32::from_ne_bytes(bytes).max(1);
-                            g.image.transmit(&mut graphics, Some(n));
-                            n
-                        });
-                        shown.insert(start, id);
-                        write!(graphics, "\x1b[{};{}H", y + 1, side + g.indent + 1).unwrap();
-                        g.image.draw(
-                            &mut graphics,
-                            id,
-                            g.offset,
-                            (cfg.height - y).min(g.image.rows - g.offset),
-                        );
-                    }
-                } else {
-                    line.draw(&mut text, cfg.style, sel.and_then(|s| s.bounds(p)));
+                line.draw(&mut text, cfg.style, sel.and_then(|s| s.bounds(p)));
+                if let Some(g) = &line.graphic
+                    && (g.offset == 0 || y == 0)
+                {
+                    let start = Point {
+                        row: p.row - g.offset,
+                        ..p
+                    };
+                    let id = old.remove(&start).unwrap_or_else(|| {
+                        let mut bytes = [0; 4];
+                        getrandom::fill(&mut bytes).expect("OS randomness");
+                        let n = u32::from_ne_bytes(bytes).max(1);
+                        g.image.transmit(&mut graphics, Some(n));
+                        n
+                    });
+                    shown.insert(start, id);
+                    write!(graphics, "\x1b[{};{}H", y + 1, side + line.inset() + 1).unwrap();
+                    g.image.draw(
+                        &mut graphics,
+                        id,
+                        g.offset,
+                        (cfg.height - y).min(g.image.rows - g.offset),
+                    );
                 }
             }
             if self.previous.get(y) != Some(&text) {
@@ -819,9 +822,11 @@ mod tests {
         let s = reader("abcdefghij tail");
         let mut p = Pager::new(&s, Config { width: 5, ..CFG });
         keys(&mut p, "w");
-        assert_eq!((p.cursor.row, p.cursor.col), (2, 1));
+        assert_eq!((p.cursor.row, p.cursor.col), (2, 0));
         keys(&mut p, "b");
         assert_eq!(p.cursor, Point::default());
+        keys(&mut p, "VG");
+        assert_eq!(s.read(None, false).unwrap()["text"], "abcdefghij tail");
     }
 
     #[test]
@@ -934,6 +939,77 @@ mod tests {
         p.resize(Config { width: 7, ..CFG });
         keys(&mut p, "ggvjl");
         assert_eq!(s.read(None, false).unwrap()["text"], "def hel");
+    }
+
+    #[test]
+    fn wrapped_quotes_lists_and_links_use_display_margins_only() {
+        let s = reader("> [文档](#end)\n> - 12345 67890\n>   next\n\n# End");
+        let mut p = Pager::new(&s, Config { width: 9, ..CFG });
+        let lines: Vec<_> = p
+            .rows(0)
+            .iter()
+            .map(|row| {
+                let mut out = String::new();
+                row.draw(&mut out, false, None);
+                out
+            })
+            .collect();
+        assert_eq!(lines, ["│ 文档", "│ • 12345", "│   67890", "│   next", ""]);
+        keys(&mut p, "Vjjj");
+        assert_eq!(
+            s.read(None, false).unwrap()["text"],
+            "文档\n• 12345 67890\n  next"
+        );
+        key(&mut p, Key::Esc);
+        mouse(&mut p, Mouse::Down(Left), 0, 0);
+        mouse(&mut p, Mouse::Up(Left), 0, 0);
+        assert_eq!(p.cursor.block, 0);
+        mouse(&mut p, Mouse::Down(Left), 3, 0);
+        mouse(&mut p, Mouse::Up(Left), 3, 0);
+        assert_eq!(p.cursor.block, 1);
+    }
+
+    #[test]
+    fn nested_blocks_fit_narrow_windows() {
+        use unicode_width::UnicodeWidthStr;
+        let s = reader(
+            "> 9. 中文👩‍💻 abcdefghijk\n>    - sublist 文字\n> 10. end\n>\n> ~~~text\n> test\t中\n> ~~~\n>\n> |表|格|\n> |--|--|\n> |1|文字|",
+        );
+        for width in 2..=64 {
+            let cfg = Config { width, ..CFG };
+            for row in layout::render(&s, 0, cfg) {
+                let mut out = String::new();
+                row.draw(&mut out, false, None);
+                assert!(out.width() <= width, "{width} columns: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_links_handle_mouse_keyboard_and_drag() {
+        for images in [true, false] {
+            let s = reader("> [![plot](waves.png)](#end)\n\n# End");
+            let mut p = Pager::new(&s, Config { images, ..CFG });
+            let y = if images { 1 } else { 0 };
+            mouse(&mut p, Mouse::Down(Left), 3, y);
+            mouse(&mut p, Mouse::Drag(Left), 8, y);
+            mouse(&mut p, Mouse::Up(Left), 8, y);
+            assert_eq!(p.cursor.block, 0);
+            assert_eq!(s.read(None, false).unwrap()["text"], "![plot](waves.png)");
+            mouse(&mut p, Mouse::Down(Left), 3, y);
+            mouse(&mut p, Mouse::Up(Left), 3, y);
+            assert_eq!(p.cursor.block, 1);
+            ctrl(&mut p, 'o');
+            key(&mut p, Key::Enter);
+            assert_eq!(p.cursor.block, 1);
+        }
+        let s = reader("![a very long label](missing.png)\n\n![a very long label](missing.png)");
+        let mut p = Pager::new(&s, Config { width: 8, ..CFG });
+        keys(&mut p, "VG");
+        assert_eq!(
+            s.read(None, true).unwrap()["text"],
+            s.read(None, true).unwrap()["markdown"]
+        );
     }
 
     #[test]
@@ -1082,6 +1158,41 @@ mod tests {
             assert_eq!(s.read(None, false).unwrap()["text"], raw);
             keys(&mut p, "k");
             assert_eq!(p.cursor, Point::default());
+        }
+    }
+    #[test]
+    fn step_reveals_each_picture_including_the_last_one() {
+        for gap in ["\n", "\n\n"] {
+            let pictures = ["![first](waves.png)", "![last](waves.png)"].join(gap);
+            let s = reader(&format!("a\nb\nc\nd\n\n{pictures}"));
+            let mut p = Pager::new(
+                &s,
+                Config {
+                    images: true,
+                    height: 5,
+                    ..CFG
+                },
+            );
+            keys(&mut p, "jjj");
+            for label in ["first", "last"] {
+                keys(&mut p, "j");
+                let at = p.cursor;
+                let g = p.row(at).graphic.as_ref().unwrap();
+                assert_eq!(g.offset + 1, g.image.rows);
+                let first = Point {
+                    row: at.row - g.offset,
+                    ..at
+                };
+                assert!(p.page().contains(&first));
+                keys(&mut p, "V");
+                assert_eq!(
+                    s.read(None, false).unwrap()["text"],
+                    format!("![{label}](waves.png)")
+                );
+                key(&mut p, Key::Esc);
+            }
+            keys(&mut p, "kkV");
+            assert_eq!(s.read(None, false).unwrap()["text"], "d");
         }
     }
     #[test]

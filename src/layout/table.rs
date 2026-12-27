@@ -1,5 +1,5 @@
 //! Size columns in terminal cells, then wrap each cell independently.
-use super::{BOLD, CYAN, DIM, Lines, Row, Session, Style, render_events};
+use super::{BOLD, CYAN, DECORATION, DIM, Lines, Row, Session, Style, render_events};
 use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
@@ -47,7 +47,7 @@ pub(super) fn render(
     let Some(header) = records.first() else {
         return;
     };
-    let limit = out.cfg.width;
+    let limit = out.width();
     let gaps = widths.len().saturating_sub(1);
     let needed = |cap: usize| widths.iter().map(|&w| w.min(cap)).sum::<usize>();
     // Keep narrow columns intact. Drop separator padding before giving up
@@ -97,7 +97,7 @@ fn rule(out: &mut Lines, widths: &[usize], padded: bool) {
 }
 
 fn stacked(out: &mut Lines, header: &[Cell], records: &[Vec<Cell>]) {
-    let width = out.cfg.width;
+    let width = out.width();
     let label = header
         .iter()
         .flatten()
@@ -136,6 +136,12 @@ fn wrap(cell: &[Row], width: usize) -> Cow<'_, [Row]> {
         let mut current = Row::default();
         let mut spaces = 0;
         for run in &line.runs {
+            // A link marker must never occupy a wrapped row of its own.
+            if run.style.attrs & DECORATION != 0
+                && current.width + spaces + run.text.width() > width
+            {
+                continue;
+            }
             let mut put = |word: &str| {
                 if word.bytes().all(|b| b == b' ') {
                     spaces += word.len();
@@ -302,6 +308,13 @@ mod tests {
         assert_eq!(rows[0], "名字 │ 例子");
         assert_eq!(rows[3], "数量 │ 1000");
         assert_eq!(rows[5], "名字 │ test");
+    }
+
+    #[test]
+    fn link_marker_never_wraps_onto_a_separate_row() {
+        let table = "|a|b|\n|---|---|\n|[long](https://example.org)|1234|";
+        assert_eq!(lines(table, 9)[2..], ["long│1234"]);
+        assert_eq!(lines(table, 10)[2..], ["long↗│1234"]);
     }
 
     #[test]

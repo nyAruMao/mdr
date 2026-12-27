@@ -66,6 +66,30 @@ fn malformed() {
     }
 }
 #[test]
+fn nested_lists_and_code_tab_stops() {
+    assert_eq!(
+        plain("- > first\n  > next\n- > second"),
+        "• │ first\n  │ next\n• │ second\n"
+    );
+    assert_eq!(
+        plain("- ~~~sh\n  echo hi\n  ~~~\n- ![plot](missing.png)"),
+        "•   echo hi\n• [image: plot]\n"
+    );
+    assert_eq!(
+        plain("1. first\n   second\n   - child\n2. last"),
+        "1. first\n   second\n   • child\n2. last\n"
+    );
+    assert_eq!(
+        plain("~~~\na\tb\tcd\n中文\te\n~~~"),
+        "  a   b   cd\n  中文    e\n"
+    );
+    assert_eq!(
+        plain("[![plot](missing.png)](#figure)"),
+        "[image: plot] (#figure)\n"
+    );
+}
+
+#[test]
 fn kitty() {
     let data = run("![example](waves.png)", &["--images", "kitty"]);
     assert!(data.starts_with("\x1b_Ga=T,f=100,t=d,c="));

@@ -54,8 +54,9 @@ impl Pane {
         Ok(true)
     }
     fn rows(&self, width: usize, height: usize) -> Vec<String> {
-        let mut rows = vec![truncate(&self.label, width).to_owned()];
-        for mut line in self.text.split('\n') {
+        let mut rows = vec![truncate(&clean(&self.label), width).to_owned()];
+        let text = clean(&self.text);
+        for mut line in text.split('\n') {
             loop {
                 if rows.len() >= height {
                     return rows;
@@ -105,9 +106,9 @@ pub fn watch(path: &Path, html_sid: Option<&str>) -> Result<()> {
                     out,
                     "\x1b[{};1H\x1b[2K{color} {}{} │ {}\x1b[0m",
                     i + 1,
-                    clean(x),
+                    x,
                     " ".repeat(w.saturating_sub(x.width())),
-                    clean(y)
+                    y
                 )?;
             }
             write!(

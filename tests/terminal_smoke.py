@@ -123,6 +123,18 @@ def check(temp):
         frame(b"\033")
         frame(mouse(0, 9, 3) + mouse(32, 11, 3) + mouse(0, 11, 3, True))
         assert query("--selection")["text"] == "326"
+    # A drag within one graphic row must not fire its link.
+    path = Path(temp) / "linked-image.md"
+    picture = f"![plot]({ROOT / 'waves.png'})"
+    path.write_text(f"> [{picture}](#end)\n\n# End\n")
+    for mode, y in [("kitty", 2), ("off", 1)]:
+        with reader(path, "--images", mode) as frame:
+            frame(mouse(0, 5, y) + mouse(32, 12, y) + mouse(0, 12, y, True))
+            item = query("--selection")
+            assert item["text"] == picture and item["first_block"] == 0
+            frame(mouse(0, 5, y) + mouse(0, 5, y, True))
+            frame(b"V")
+            assert query("--selection")["text"] == "End"
     with reader(ROOT / "demo.md", "--images", "kitty") as frame:
         assert b"TOC" in frame(b"t")
         assert b"\033_Ga=t" in (frame(b"j") + frame(b"j"))

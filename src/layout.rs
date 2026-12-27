@@ -36,10 +36,25 @@ impl Config {
     }
 }
 pub fn clean(s: &str) -> String {
-    s.chars()
-        .filter(|c| !c.is_control() || matches!(*c, '\n' | '\t'))
-        .collect::<String>()
-        .replace('\t', "    ")
+    let mut out = String::with_capacity(s.len());
+    let mut stop = 0;
+    for c in s.chars() {
+        match c {
+            '\n' => {
+                out.push(c);
+                stop = out.len();
+            }
+            '\t' => {
+                // Keep four-column tab stops in sync with the HTML reader.
+                let spaces = 4 - out[stop..].width() % 4;
+                out.extend(std::iter::repeat_n(' ', spaces));
+                stop = out.len();
+            }
+            _ if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 pub fn truncate(s: &str, cols: usize) -> &str {
     let mut n = 0;
@@ -77,18 +92,44 @@ struct Run {
 pub struct Graphic {
     pub image: Arc<Picture>,
     pub offset: usize,
-    pub indent: usize,
-    pub label: Arc<str>,
+    indent: usize,
+    link: Option<Arc<str>>,
 }
+
+// Prefixes follow container order. A quote in an item starts with "• │ ",
+// while an item in a quote starts with "│ • ". Only the first line has a bullet.
+#[derive(Clone, Default, PartialEq)]
+struct Margin {
+    text: Option<Arc<str>>,
+    width: usize,
+}
+impl Margin {
+    fn text(&self) -> &str {
+        self.text.as_deref().unwrap_or_default()
+    }
+    fn append(&self, label: &str) -> Self {
+        Self {
+            text: Some(format!("{}{label}", self.text()).into()),
+            width: self.width + label.width(),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Row {
     runs: Vec<Run>,
     panel: Option<Arc<panel::Panel>>,
+    margin: Margin,
+    literal: Option<Arc<str>>,
     pub width: usize,
     pub soft: bool,
+    wrap_spaces: usize,
     pub graphic: Option<Graphic>,
 }
 impl Row {
+    pub fn inset(&self) -> usize {
+        self.margin.width + self.panel_inset() + self.graphic.as_ref().map_or(0, |g| g.indent)
+    }
     fn append(&mut self, text: &str, w: usize, style: &Style) {
         if self.runs.last().is_none_or(|r| r.style != *style) {
             self.runs.push(Run {
@@ -118,7 +159,7 @@ impl Row {
             }
         }
         let mut last = previous
-            .filter(|_| self.soft)
+            .filter(|r| self.soft && r.wrap_spaces == 0)
             .and_then(|r| r.content_cells().last())
             .map_or(0, |(_, g, _)| class(g));
         self.content_cells().filter_map(move |(x, g, _)| {
@@ -154,7 +195,13 @@ impl Row {
             .find(|t| t.0 > x)
             .map_or_else(|| self.snap(x), |t| t.0)
     }
+    pub fn screen_link(&self, x: usize) -> Option<Arc<str>> {
+        self.link(x.checked_sub(self.inset())?)
+    }
     pub fn link(&self, x: usize) -> Option<Arc<str>> {
+        if let Some(g) = &self.graphic {
+            return g.link.clone().filter(|_| x < g.image.cols);
+        }
         self.cells()
             .find(|(n, c, _)| x >= *n && x < n + c.width())?
             .2
@@ -165,14 +212,16 @@ impl Row {
         self.runs
             .iter()
             .filter_map(|r| r.style.link.clone())
+            .chain(self.graphic.iter().filter_map(|g| g.link.clone()))
             .filter(|s| s.starts_with('#') || external(s) || relative(s).is_some())
     }
     pub fn draw(&self, out: &mut String, style: bool, highlight: Option<(usize, usize)>) {
+        out.push_str(self.margin.text());
         if let Some(panel) = &self.panel {
             if style {
                 return self.draw_code(out, panel, highlight);
             }
-            out.extend(std::iter::repeat_n(' ', self.inset()));
+            out.extend(std::iter::repeat_n(' ', self.panel_inset()));
         }
         let mut active = 0;
         let mut link = None;
@@ -228,8 +277,36 @@ struct Lines {
     rows: Vec<Row>,
     current: Row,
     style: Style,
+    continuation: Margin,
 }
 impl Lines {
+    fn push_margin(&mut self, label: &str, repeat: bool) -> Margin {
+        self.flush();
+        let previous = self.continuation.clone();
+        let budget = self.cfg.width.saturating_sub(2).min(self.cfg.width / 2);
+        if previous.width + label.width() <= budget {
+            self.current.margin = self.current.margin.append(label);
+            self.continuation = if repeat {
+                previous.append(label)
+            } else {
+                previous.append(&" ".repeat(label.width()))
+            };
+        } else if !repeat {
+            // The marker itself still needs to be readable on very narrow screens.
+            self.text(label);
+        }
+        previous
+    }
+    fn pop_margin(&mut self, previous: Margin) {
+        if !self.current.runs.is_empty() || self.current.margin != self.continuation {
+            self.newline();
+        }
+        self.current.margin = previous.clone();
+        self.continuation = previous;
+    }
+    fn width(&self) -> usize {
+        self.cfg.width - self.current.margin.width
+    }
     fn flush(&mut self) {
         if !self.current.runs.is_empty() {
             self.newline()
@@ -237,21 +314,31 @@ impl Lines {
     }
     fn newline(&mut self) {
         self.rows.push(std::mem::take(&mut self.current));
+        self.current.margin = self.continuation.clone();
     }
     fn text(&mut self, text: &str) {
         // Keep words together where possible. Never discard whitespace:
         // joining soft rows must reconstruct the original selection.
-        if self.current.width + text.len() > self.cfg.width && text.contains(' ') {
+        if self.current.width + text.len() > self.width() && text.contains(' ') {
             for word in text.split_word_bounds() {
                 let width = word.width();
-                if width <= self.cfg.width
-                    && self.current.width + width > self.cfg.width
-                    && !word.trim().is_empty()
-                {
-                    self.newline();
-                    self.current.soft = true;
+                let room = self.width().saturating_sub(self.current.width);
+                if width > room && word.bytes().all(|b| b == b' ') {
+                    // A space after the final cell should not create a blank row.
+                    // Restore it when a selection spans the wrap.
+                    self.graphemes(&word[..room]);
+                    self.current.wrap_spaces += width - room;
+                } else {
+                    if width > room
+                        && width <= self.cfg.width - self.continuation.width
+                        && self.current.width > 0
+                        && !word.trim().is_empty()
+                    {
+                        self.newline();
+                        self.current.soft = true;
+                    }
+                    self.graphemes(word);
                 }
-                self.graphemes(word);
             }
         } else {
             self.graphemes(text);
@@ -264,26 +351,59 @@ impl Lines {
                 continue;
             }
             let w = g.width();
-            if self.current.width > 0 && self.current.width + w > self.cfg.width {
+            if self.current.width > 0 && self.current.width + w > self.width() {
                 self.newline();
                 self.current.soft = true;
             }
             self.current.append(g, w, &self.style);
         }
     }
+    fn finish_link(&mut self, mut style: Style) {
+        let Some(href) = style.link.as_ref().filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let suffix = if !self.cfg.style || style.attrs & (WEB | FILE | CYAN) == 0 {
+            format!(" ({href})")
+        } else if style.attrs & (WEB | FILE) != 0 {
+            style.attrs |= DECORATION;
+            if style.attrs & WEB != 0 { "↗" } else { "→" }.into()
+        } else {
+            return;
+        };
+        let marker = style.attrs & DECORATION != 0;
+        let width = suffix.width();
+        // Images occupy their own rows. Attach a marker to a text placeholder
+        // only when it fits, never emit a stray arrow on a line by itself.
+        if self.current.runs.is_empty()
+            && let Some(row) = self.rows.last_mut()
+            && row.literal.is_some()
+            && row.graphic.is_none()
+            && row.runs.last().and_then(|r| r.style.link.as_ref()) == Some(href)
+            && row.width + row.inset() + width <= self.cfg.width
+        {
+            row.append(&suffix, width, if marker { &style } else { &self.style });
+        } else if !marker {
+            self.text(if self.current.runs.is_empty() {
+                suffix.trim_start()
+            } else {
+                &suffix
+            });
+        } else if !self.current.runs.is_empty() && self.current.width + width <= self.width() {
+            self.current.append(&suffix, width, &style);
+        }
+    }
     fn graphic(&mut self, image: Arc<Picture>, indent: usize, label: String) {
         self.flush();
         let label: Arc<str> = label.into();
         for offset in 0..image.rows {
-            self.rows.push(Row {
-                graphic: Some(Graphic {
-                    image: image.clone(),
-                    indent,
-                    offset,
-                    label: label.clone(),
-                }),
-                ..Default::default()
+            self.current.literal = Some(label.clone());
+            self.current.graphic = Some(Graphic {
+                image: image.clone(),
+                indent,
+                offset,
+                link: self.style.link.clone(),
             });
+            self.newline();
         }
     }
     fn formula(&mut self, raw: &str) {
@@ -320,10 +440,11 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
         rows: vec![],
         current: Row::default(),
         style: Style::default(),
+        continuation: Margin::default(),
     };
     let mut events = events.into_iter();
     let mut lists = Vec::<Option<u64>>::new();
-    let mut quotes = 0;
+    let mut margins = vec![];
     let mut stack = vec![];
     while let Some(e) = events.next() {
         match e {
@@ -340,12 +461,14 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                     continue;
                 }
                 lines.flush();
+                let label = format!("![{alt}]({src})");
                 if cfg.images
-                    && let Some(pic) =
-                        picture::local(&s.base, &src).and_then(|img| cfg.bounds(0).fit(img, false))
+                    && let Some(pic) = picture::local(&s.base, &src)
+                        .and_then(|img| cfg.bounds(lines.current.margin.width).fit(img, false))
                 {
-                    lines.graphic(pic, 0, format!("![{alt}]({src})"));
+                    lines.graphic(pic, 0, label);
                 } else {
+                    let first = lines.rows.len();
                     let kind = if cfg.images {
                         "image unavailable"
                     } else {
@@ -356,6 +479,10 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                         if alt.is_empty() { &src } else { &alt }
                     ));
                     lines.flush();
+                    let literal: Arc<str> = label.into();
+                    for row in &mut lines.rows[first..] {
+                        row.literal = Some(literal.clone());
+                    }
                 }
             }
             Event::Start(t) => {
@@ -372,27 +499,30 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                         } else if url.starts_with('#') {
                             UNDER | CYAN
                         } else if relative(&url).is_some() {
+                            if cfg.style && s.library.register(s, &url).is_none() {
+                                lines.style.attrs |= DIM;
+                                continue;
+                            }
                             UNDER | FILE
                         } else {
                             DIM
                         };
                         lines.style.link = Some(url.into());
                     }
-                    Tag::BlockQuote(_) => quotes += 1,
-                    Tag::Paragraph if quotes > 0 => lines.text(&"│ ".repeat(quotes)),
+                    Tag::BlockQuote(_) => margins.push(lines.push_margin("│ ", true)),
                     Tag::List(n) => {
                         lines.flush();
                         lists.push(n);
                     }
                     Tag::Item => {
-                        lines.flush();
-                        lines.text(&"  ".repeat(lists.len().saturating_sub(1)));
-                        if let Some(Some(n)) = lists.last_mut() {
-                            lines.text(&format!("{n}. "));
+                        let marker = if let Some(Some(n)) = lists.last_mut() {
+                            let marker = format!("{n}. ");
                             *n = n.saturating_add(1);
+                            marker
                         } else {
-                            lines.text("• ")
-                        }
+                            "• ".to_owned()
+                        };
+                        margins.push(lines.push_margin(&marker, false));
                     }
                     _ => {}
                 }
@@ -404,29 +534,11 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                         lists.pop();
                         lines.flush();
                     }
-                    TagEnd::BlockQuote(_) => {
-                        quotes -= 1;
-                        lines.flush();
+                    TagEnd::BlockQuote(_) | TagEnd::Item => {
+                        lines.pop_margin(margins.pop().unwrap_or_default());
                     }
-                    TagEnd::Item | TagEnd::Paragraph | TagEnd::Heading(_) => lines.flush(),
-                    TagEnd::Link => {
-                        if let Some(href) = finished.link.as_ref().filter(|s| !s.is_empty()) {
-                            if !cfg.style || finished.attrs & (WEB | FILE | CYAN) == 0 {
-                                lines.text(&format!(" ({href})"))
-                            } else if finished.attrs & (WEB | FILE) != 0
-                                && lines.current.width < cfg.width
-                            {
-                                let arrow = if finished.attrs & WEB != 0 {
-                                    "↗"
-                                } else {
-                                    "→"
-                                };
-                                let mut marker = finished;
-                                marker.attrs |= DECORATION;
-                                lines.current.append(arrow, arrow.width(), &marker);
-                            }
-                        }
-                    }
+                    TagEnd::Paragraph | TagEnd::Heading(_) => lines.flush(),
+                    TagEnd::Link => lines.finish_link(finished),
                     _ => {}
                 }
             }
@@ -445,14 +557,9 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                 lines.style.attrs = old;
             }
             Event::DisplayMath(t) => lines.formula(&t),
-            Event::SoftBreak | Event::HardBreak => {
-                lines.flush();
-                if quotes > 0 {
-                    lines.text(&"│ ".repeat(quotes));
-                }
-            }
+            Event::SoftBreak | Event::HardBreak => lines.flush(),
             Event::Rule => {
-                lines.text(&"─".repeat(cfg.width.min(40)));
+                lines.text(&"─".repeat(lines.width().min(40)));
                 lines.flush();
             }
             _ => {}
@@ -553,17 +660,33 @@ impl Selection {
                 let Some((lo, hi)) = self.bounds(p) else {
                     continue;
                 };
-                if let Some(g) = &line.graphic
-                    && g.offset > 0
+                if let Some(literal) = &line.literal
+                    && row > 0
                     && p != self.a.line()
+                    && rows[row - 1]
+                        .literal
+                        .as_ref()
+                        .is_some_and(|previous| Arc::ptr_eq(previous, literal))
                 {
                     continue;
                 }
-                if !text.is_empty() && !line.soft {
-                    text.push('\n')
+                if !text.is_empty() {
+                    if line.soft && row > 0 {
+                        text.extend(std::iter::repeat_n(' ', rows[row - 1].wrap_spaces));
+                    } else {
+                        text.push('\n');
+                    }
                 }
-                if let Some(g) = &line.graphic {
-                    text.push_str(&g.label)
+                if !line.soft && (self.linewise || p != self.a.line()) && line.margin.width > 0 {
+                    let prefix = line.margin.text().replace("│ ", "");
+                    text.push_str(if text.is_empty() {
+                        prefix.trim_start()
+                    } else {
+                        &prefix
+                    });
+                }
+                if let Some(literal) = &line.literal {
+                    text.push_str(literal)
                 } else {
                     for (n, c, _) in line.content_cells() {
                         if (lo..=hi).contains(&n) {
@@ -591,6 +714,7 @@ pub fn print(s: &Session, cfg: Config) -> io::Result<()> {
         let mut buffer = String::new();
         for row in render(s, i, cfg) {
             if let Some(g) = row.graphic {
+                buffer.push_str(row.margin.text());
                 if g.offset == 0 {
                     buffer.push_str(&" ".repeat(g.indent));
                     g.image.transmit(&mut buffer, None);

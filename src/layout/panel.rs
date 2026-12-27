@@ -15,7 +15,7 @@ impl Lines {
     pub(super) fn code(&mut self, language: &str, source: &str) {
         self.flush();
         let start = self.rows.len();
-        let width = self.cfg.width;
+        let width = self.width();
         let inset = width.saturating_sub(2).min(2);
         self.cfg.width -= inset;
         let source = clean(source);
@@ -29,7 +29,7 @@ impl Lines {
             self.graphemes(&source);
         }
         self.flush();
-        self.cfg.width = width;
+        self.cfg.width += inset;
 
         let rows = &mut self.rows[start..];
         let longest = rows.iter().map(|r| r.width).max().unwrap_or_default();
@@ -54,7 +54,7 @@ impl Lines {
 }
 
 impl Row {
-    pub fn inset(&self) -> usize {
+    pub(super) fn panel_inset(&self) -> usize {
         self.panel.as_ref().map_or(0, |p| p.inset)
     }
 
