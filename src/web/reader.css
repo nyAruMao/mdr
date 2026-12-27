@@ -55,6 +55,13 @@ article h1, article h2, article h3, article h4 { line-height: 1.35; font-family:
 article h1 { font-size: clamp(30px,3.2vw,40px); font-weight: 720 }
 article h2 { font-size: 1.38em }
 article a { color: var(--accent); text-underline-offset: .2em }
+article a[target="_blank"] { color: #854587 }
+article a[data-file] { color: #315dab }
+.dark article a[target="_blank"] { color: #eeb4eb }
+.dark article a[data-file] { color: #9bc3ff }
+article a[target="_blank"]::after { content: "↗" }
+article a[data-file]::after { content: "→" }
+article a[aria-disabled] { color: var(--muted); text-decoration: none }
 article p { margin: .8em 0 }
 article ul, article ol { padding-left: 1.45em }
 article li::marker { color: var(--accent) }

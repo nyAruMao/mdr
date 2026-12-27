@@ -2,6 +2,7 @@
 use crate::{
     STOP,
     document::{Index, alt_text},
+    links::external,
     math, picture,
     session::{self, Session, Span},
 };
@@ -26,17 +27,24 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
 }
-pub fn external(href: &str) -> bool {
-    ["https://", "http://", "mailto:"]
-        .iter()
-        .any(|prefix| href.starts_with(prefix))
-}
-fn link(doc: &Index, href: &str) -> String {
+fn link(state: &Session, href: &str) -> String {
     let url = esc(href);
-    if let Some(i) = doc.resolve(href) {
+    if let Some(i) = state.doc.resolve(href) {
         format!("<a href=\"{url}\" data-target=\"{i}\">")
     } else if external(href) {
         format!("<a href=\"{url}\" target=\"_blank\" rel=\"noreferrer\">")
+    } else if let Some(n) = state.library.register(state, href) {
+        let root = if state.number == 0 { "" } else { "../../" };
+        let target = if n == 0 {
+            String::new()
+        } else {
+            format!("doc/{n}/")
+        };
+        let hash = href.find('#').map_or("", |i| &href[i..]);
+        format!(
+            r#"<a data-file href="{root}{target}{}" title="{url}">"#,
+            esc(hash)
+        )
     } else {
         format!("<a title=\"{url}\" aria-disabled=\"true\">")
     }
@@ -80,7 +88,7 @@ fn fragment(state: &Session, images: bool, chunk: usize) -> String {
                     image(state, images, &dest_url, &alt_text(&mut events)).into(),
                 ),
                 Event::Start(Tag::Link { dest_url, .. }) => {
-                    Event::InlineHtml(link(&state.doc, &dest_url).into())
+                    Event::InlineHtml(link(state, &dest_url).into())
                 }
                 Event::End(TagEnd::Link) => Event::InlineHtml("</a>".into()),
                 Event::InlineMath(t) => Event::InlineHtml(formula(&t, false).into()),
@@ -235,7 +243,22 @@ impl Reader {
         if header("Host") != self.host {
             return fail(req, 404);
         }
-        let state = &self.state;
+        let child;
+        let (state, path) = if let Some(rest) = path.strip_prefix("doc/") {
+            let Some((number, path)) = rest.split_once('/') else {
+                return fail(req, 404);
+            };
+            let Some(id) = number.parse::<usize>().ok().filter(|n| *n != 0) else {
+                return fail(req, 404);
+            };
+            let Ok(file) = self.state.document(id) else {
+                return fail(req, 404);
+            };
+            child = file;
+            (&child, path)
+        } else {
+            (self.state.as_ref(), path)
+        };
         if req.method() == &Method::Post {
             if path != "selection"
                 || header("Origin") != format!("http://{}", self.host)
@@ -282,12 +305,14 @@ impl Reader {
             {
                 // First-chunk math and image work belongs on the HTTP thread,
                 // never on the terminal's input loop.
-                (
-                    HTML,
+                let html = if state.number == 0 {
                     self.initial
                         .get_or_init(|| page(state, self.images))
-                        .clone(),
-                )
+                        .clone()
+                } else {
+                    page(state, self.images)
+                };
+                (HTML, html)
             }
             "reader.js" => (JS, include_str!("web/reader.js").to_owned()),
             "diagram-worker.js" if self.images => {
@@ -387,12 +412,7 @@ pub struct Companion {
 
 impl Companion {
     pub fn start(source: &Session, images: bool) -> Result<Self> {
-        let state = Arc::new(Session::new(
-            source.doc.clone(),
-            source.path.clone(),
-            source.base.clone(),
-            "html",
-        ));
+        let state = Arc::new(Session::view(source.library.clone(), "html"));
         let (url, run) = start(state.clone(), images)?;
         let socket = session::publish(&state)?;
         thread::Builder::new().name("mdr-html".into()).spawn(run)?;
@@ -402,8 +422,13 @@ impl Companion {
         })
     }
 
-    pub fn open(&self, block: usize) -> std::io::Result<()> {
-        open_browser(&format!("{}?block={block}", self.url))
+    pub fn open(&self, number: usize, block: usize) -> std::io::Result<()> {
+        let file = if number == 0 {
+            String::new()
+        } else {
+            format!("doc/{number}/")
+        };
+        open_browser(&format!("{}{file}?block={block}", self.url))
     }
 }
 

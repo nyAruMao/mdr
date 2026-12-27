@@ -2,7 +2,7 @@ use super::{Action, Mouse, MouseButton, MouseEvent, Pager, Point, layout};
 use std::fmt::Write;
 use unicode_width::UnicodeWidthStr;
 
-impl Pager<'_> {
+impl Pager {
     pub(super) fn sidebar_width(&self) -> usize {
         if self.toc.is_none() {
             return 0;

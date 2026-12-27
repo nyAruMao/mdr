@@ -5,6 +5,7 @@ mod toc;
 use crate::{
     STOP,
     layout::{self, Config, Point, Row, Selection},
+    links,
     session::{Session, Span},
     web,
 };
@@ -68,8 +69,8 @@ impl Drop for Screen {
     }
 }
 
-struct Pager<'a> {
-    s: &'a Session,
+struct Pager {
+    s: Session,
     cfg: Config,
     cache: LruCache<usize, Vec<Row>>,
     top: Point,
@@ -77,8 +78,8 @@ struct Pager<'a> {
     goal: usize,
     anchor: Option<(Point, bool)>,
     drag: Option<Point>,
-    history: VecDeque<(Point, Point)>,
-    future: Vec<(Point, Point)>,
+    history: VecDeque<(usize, Point, Point)>,
+    future: Vec<(usize, Point, Point)>,
     toc: Option<usize>,
     choice: Option<usize>,
     message: String,
@@ -86,10 +87,10 @@ struct Pager<'a> {
     visible: HashMap<Point, u32>,
     previous: Vec<String>,
 }
-impl<'a> Pager<'a> {
-    fn new(s: &'a Session, cfg: Config) -> Self {
+impl Pager {
+    fn new(s: &Session, cfg: Config) -> Self {
         Self {
-            s,
+            s: s.clone(),
             cfg,
             cache: LruCache::new((cfg.height * 2 + 4).try_into().unwrap()),
             top: Point::default(),
@@ -108,7 +109,7 @@ impl<'a> Pager<'a> {
         }
     }
     fn rows(&mut self, i: usize) -> &[Row] {
-        let s = self.s;
+        let s = &self.s;
         let cfg = Config {
             width: self.cfg.width.saturating_sub(self.sidebar_width()).max(2),
             ..self.cfg
@@ -128,6 +129,7 @@ impl<'a> Pager<'a> {
         &self.rows(p.block)[p.row]
     }
     fn clamp(&mut self, mut p: Point) -> Point {
+        p.block = p.block.min(self.s.doc.len().saturating_sub(1));
         p.row = p.row.min(self.rows(p.block).len() - 1);
         p.col = self.row(p).snap(p.col);
         p
@@ -190,6 +192,9 @@ impl<'a> Pager<'a> {
             block,
             ..Point::default()
         });
+        self.position(block);
+    }
+    fn position(&mut self, block: usize) {
         self.goal = 0;
         self.cursor = Point {
             block,
@@ -240,11 +245,32 @@ impl<'a> Pager<'a> {
             .unwrap_or_else(|| self.s.sid.clone())
     }
     fn visit(&mut self, href: &str) {
-        if web::external(href) {
+        if links::external(href) {
             self.message = match web::open_browser(href) {
                 Ok(()) => format!("Opening {href}"),
                 Err(e) => format!("Cannot open link: {e}"),
             };
+            return;
+        }
+        if links::relative(href).is_some() {
+            let Some(id) = self.s.library.register(&self.s, href) else {
+                self.message = format!("Unavailable file {href}");
+                return;
+            };
+            let Ok(dest) = self.s.document(id) else {
+                self.message = format!("Cannot read {href}");
+                return;
+            };
+            let target = match href.find('#') {
+                None => 0,
+                Some(i) => dest.doc.resolve(&href[i..]).unwrap_or_else(|| {
+                    self.message = format!("Missing target {href}");
+                    0
+                }),
+            };
+            self.push_history();
+            self.switch(dest);
+            self.position(target);
             return;
         }
         let Some(target) = self.s.doc.resolve(href) else {
@@ -258,25 +284,53 @@ impl<'a> Pager<'a> {
         if self.anchor.is_some() || target == self.cursor {
             return;
         }
+        self.push_history();
+    }
+    fn switch(&mut self, dest: Session) {
+        self.anchor = None;
+        self.choice = None;
+        if self.s.number != dest.number {
+            self.clear();
+            self.cache.clear();
+            self.previous.clear();
+            self.s = dest;
+            self.s.update(None, None);
+        }
+    }
+    fn push_history(&mut self) {
         if self.history.len() == 128 {
             self.history.pop_front();
         }
-        self.history.push_back((self.cursor, self.top));
+        self.history
+            .push_back((self.s.number, self.cursor, self.top));
         self.future.clear();
     }
     fn travel(&mut self, forward: bool) {
         self.choice = None;
-        let here = (self.cursor, self.top);
+        let here = (self.s.number, self.cursor, self.top);
         let destination = if forward {
-            self.future.pop().inspect(|_| self.history.push_back(here))
+            self.future.last()
         } else {
-            self.history.pop_back().inspect(|_| self.future.push(here))
+            self.history.back()
         };
-        if let Some((p, top)) = destination {
-            self.cursor = self.clamp(p);
-            self.top = self.clamp(top).line();
-            self.goal = self.cursor.col;
+        let Some(&(number, p, top)) = destination else {
+            return;
+        };
+        let Ok(dest) = self.s.document(number) else {
+            self.message = "Document no longer available".into();
+            return;
+        };
+        if forward {
+            self.future.pop();
+            self.history.push_back(here);
+        } else {
+            self.history.pop_back();
+            self.future.push(here);
         }
+        self.switch(dest);
+        self.cursor = self.clamp(p);
+        self.top = self.clamp(top).line();
+        self.goal = self.cursor.col;
     }
     fn link(&mut self, cycle: bool) {
         let cursor = self.cursor;
@@ -507,7 +561,9 @@ impl<'a> Pager<'a> {
                     self.anchor = Some((start, false));
                 } else if up
                     && let Some(href) = self.row(p).link(x)
-                    && (href.starts_with('#') || web::external(&href))
+                    && (href.starts_with('#')
+                        || links::external(&href)
+                        || links::relative(&href).is_some())
                 {
                     self.visit(&href);
                 }
@@ -663,7 +719,7 @@ pub fn run(s: &Session, cfg: Config, mouse: bool, html_images: bool) -> io::Resu
                         if browser.is_none() {
                             browser = Some(web::Companion::start(s, html_images)?);
                         }
-                        browser.as_ref().unwrap().open(block)?;
+                        browser.as_ref().unwrap().open(pager.s.number, block)?;
                         Ok(())
                     })();
                     pager.message = match result {
@@ -710,23 +766,23 @@ mod tests {
         style: true,
         cell: (10, 20),
     };
-    fn key(p: &mut Pager<'_>, code: Key) {
+    fn key(p: &mut Pager, code: Key) {
         send(p, KeyEvent::new(code, Mods::empty()));
     }
-    fn ctrl(p: &mut Pager<'_>, c: char) {
+    fn ctrl(p: &mut Pager, c: char) {
         send(p, KeyEvent::new(Key::Char(c), Mods::CONTROL));
     }
-    fn send(p: &mut Pager<'_>, event: KeyEvent) {
+    fn send(p: &mut Pager, event: KeyEvent) {
         let action = keys::decode(event, &mut p.pending_g);
         p.action(action);
         p.sync();
     }
-    fn keys(p: &mut Pager<'_>, sequence: &str) {
+    fn keys(p: &mut Pager, sequence: &str) {
         for c in sequence.chars() {
             key(p, Key::Char(c))
         }
     }
-    fn mouse(p: &mut Pager<'_>, kind: Mouse, x: u16, y: u16) {
+    fn mouse(p: &mut Pager, kind: Mouse, x: u16, y: u16) {
         p.mouse(MouseEvent {
             kind,
             column: x,

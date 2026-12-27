@@ -282,6 +282,12 @@ if (!headings.length) $("nav").hidden = true;
 
 history.scrollRestoration = "manual";
 article.addEventListener("click", event => {
+  const file = event.target.closest("a[data-file]");
+  if (file) {
+    const block = blockOf(file);
+    history.replaceState({block: +block.dataset.id, offset: block.getBoundingClientRect().top}, "");
+    return;
+  }
   const link = event.target.closest("a[data-target]");
   if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
@@ -583,7 +589,7 @@ document.addEventListener("keydown", async event => {
   if (!mode && ["j", "k", "h", "l", "v", "V", "[", "]", "g", "G"].includes(key)) syncViewport();
   const goStart = key === "g" && pendingG;
   pendingG = key === "g" && !goStart;
-  if (!mode && key === "Backspace" && history.state) {
+  if (!mode && key === "Backspace" && (history.state || location.pathname.includes("/doc/"))) {
     event.preventDefault();
     history.back();
     return;

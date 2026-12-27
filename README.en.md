@@ -1,0 +1,147 @@
+# mdr
+
+[简体中文](README.md) · **English**
+
+Read Markdown in a terminal or browser. Both views share a Rust backend and a live selection interface. The Unix executable embeds the browser assets and terminal math font. It runs offline without Python, Node.js, or TeX Live.
+
+## Install
+
+Build with Rust 1.99 or later and Cargo. Run the following from the project directory with `~/.local/bin` on your PATH.
+
+```sh
+cargo install --locked --path . --root "$HOME/.local"
+mdr demo.md
+mdr demo.md --html
+mdr demo.md --no-mouse
+mdr README.md --images off
+mdr demo.md --plain
+echo 'Inline math $x_i^2$' | mdr -
+```
+
+To try it without installing, run `cargo run --release --locked -- demo.md`. You can copy `target/release/mdr` to another machine on the same platform. Keep a document's image files alongside it.
+
+## Mouse
+
+Full-screen mode uses SGR mouse reporting. Scroll the wheel to move three lines per step. Click to position the cursor or follow a link. Drag to select text and scroll while dragging to extend the selection. Right-click to clear the selection or go back if nothing is selected. Use `--no-mouse` for the terminal's native selection and context menu.
+
+## Live selections
+
+Press `v` to select characters and use `h/j/k/l` or arrow keys to extend the range. Press `V` for lines in the terminal or Markdown blocks in the browser. Use `o` to swap endpoints and Esc to clear the selection. Both views support dragging. Resizing the terminal clears the selection.
+
+Read the selection from another terminal while the reader is running. Selecting text only updates in-memory state. It doesn't append excerpts or call an AI service.
+
+```sh
+mdr --sessions
+mdr --selection
+mdr --selection 8b327d51ac60
+mdr --selection 8b327d51ac60:3 --context
+```
+
+Use a session ID for the latest selection or a selection ID for an exact revision. Copy the ID from the terminal status bar or click it in the browser header. An expired revision returns JSON `null`. Specify an ID if multiple sessions are open. Tabs on the same HTML service share a session. Switching documents invalidates the previous selection.
+
+```python
+import json
+import subprocess
+
+def query(*args):
+    return json.loads(subprocess.check_output(["mdr", *args]))
+
+for window in query("--sessions"):
+    if sid := window["selection_id"]:
+        if result := query("--selection", sid, "--context"):
+            print(result["text"])
+```
+
+The JSON includes `session_id`, `selection_id`, `document`, `view`, `text`, zero-based `first_block` and `last_block`, and the inclusive one-based source lines `start_line` and `end_line`. Add `--context` for the enclosing Markdown blocks in `markdown`, which may include unselected text. Selected text omits soft wraps and link indicators. Browser and graphical math return TeX. Terminal text math retains Unicode. Images return references.
+
+Clients use private Unix sockets under `$XDG_RUNTIME_DIR/mdr/` or a per-user temporary directory. They need local access as the same user. Browser selection updates send range endpoints and partial edge text, with a 4 MiB request limit. The reader resolves intervening blocks when a client requests the selection.
+
+## HTML reader
+
+`mdr demo.md --html` starts a local server on a temporary loopback port and opens a browser. Add `--no-open` to print the URL only. Keep the process running while reading and press Ctrl-C to stop. The page provides an outline, light and dark themes, native MathML via math-core, and embedded local images. Raw HTML displays as text.
+
+### Mermaid
+
+```mermaid
+flowchart LR
+    A[Open document] --> B[Build index] --> C[Render on demand]
+```
+
+The first visible Mermaid block loads the [bundled renderer](src/web/vendor/README.md). A Web Worker produces static SVG. Click a diagram to select its source or use its source toggle to select a portion. Diagram links and scripts stay inactive. The terminal, `--images off`, syntax errors, and timeouts all show the source.
+
+## Links and languages
+
+[Install](#install) · [简体中文](README.md#链接与跳转) · [CommonMark specification](https://spec.commonmark.org/)
+
+An underlined link jumps within the document. **→** opens another Markdown file. **↗** opens HTTP, HTTPS, or mail links in the system's default application. Press Shift-Tab to inspect a link's address before pressing Enter.
+
+For bilingual documentation, link the editions with `[English](README.en.md)` and `[简体中文](README.md)`. The reader follows relative links to existing `.md` or `.markdown` files inside the starting directory and its descendants. Use `[Install](docs/guide.md#install)` to open a section. A file loads when you follow its link. Each file has its own outline, relative images, and selection context.
+
+Headings can use explicit IDs such as `## Equations {#formulas}`. Otherwise the reader lowercases the heading text and replaces spaces with hyphens. Duplicate IDs get numeric suffixes. Native footnote navigation is not yet supported.
+
+Use the browser's Back and Forward controls to revisit locations. Browser search covers mounted chunks. To select a long document use `ggVG` and Ctrl-C to copy it.
+
+## Tables
+
+Both views support pipe tables, alignment, escaped pipes and explicit `<br>` breaks in cells. The terminal wraps cells independently, removes separator padding if needed and switches to one record at a time in very narrow windows. Table images appear as references. Wide browser tables scroll horizontally inside the page.
+
+Full tables use tabs between cells and preserve TeX and explicit breaks in selections. Partial terminal selections follow the highlight. Use `--context` for the original Markdown.
+
+## Loading and caching
+
+The reader loads the source and indexes top-level blocks, line offsets, headings, anchors, and reference definitions. Both views lay out blocks on demand. A single large table, list, or code block still loads as a unit. The opening document stays in memory alongside a cache of up to three linked documents.
+
+The terminal caches up to twice the viewport height plus four blocks. The browser loads the outline and first chunk, then fetches nearby chunks and replaces distant content with placeholders. Each chunk contains up to 64 blocks, splitting earlier near 16 KiB. Plain output processes the entire document. Caches for MathML and formula images hold 128 and 32 results, respectively. Selections and document caches are ephemeral.
+
+## Terminal keys
+
+| Keys | Action |
+| --- | --- |
+| `j` / `k`, arrows | Move down or up a line, skipping images in one step |
+| `h` / `l` | Move left or right |
+| `w` / `b` | Next or previous word start |
+| `0` / `$` | Start or end of line |
+| `[` / `]` | Previous or next heading |
+| `t` | Toggle the outline and chapter preview |
+| `O` | Open the current block or previewed heading in the browser |
+| Enter / Shift-Tab | Follow a link or cycle through links in the current block |
+| Ctrl-O or Backspace | Go back |
+| Tab or Ctrl-I | Go forward, or cycle links if there is no forward history |
+| `gg` / `G` | Top or bottom of the document |
+| Ctrl-B / Ctrl-F | Page up or down |
+| Ctrl-U / Ctrl-D | Scroll half a page up or down |
+| `q` or Ctrl-C | Quit and restore the terminal |
+
+In the outline use `j/k`, arrows, the wheel, paging keys or `gg/G`. Click a heading or press Enter to jump. Esc, `q` or `t` cancels the preview. Narrow windows show the outline alone.
+
+Uppercase `O` shares the document index with a separate browser session. The sessions keep independent selections. Quitting the terminal stops its browser service. Run `mdr --html file.md` for an independent service.
+
+Stdin, redirected output, and `--plain` produce a continuous printout. Use `--no-style` to disable body styling and OSC 8 links.
+
+## Terminal math and images
+
+Use `$x_i^2$` or `\(x_i^2\)` inline and `$$…$$` or `\[…\]` for display math.
+
+$$
+\sum_{k=1}^{n} k = \frac{n(n+1)}{2}
+$$
+
+Simple formulas use Unicode, including common Greek letters, fractions, sums and matrices. Complex display math can use transparent PNGs rendered by latex-rust with STIX Two Math. Layout stays at 10 pt while output resolution follows the terminal cell height. In cases, outer fractions use display style unless explicitly compact. Unsupported input falls back to text or source.
+
+`--images auto` detects Kitty. `--images kitty` forces Kitty graphics. `--images off` uses placeholders and disables graphics. Local image paths resolve relative to the current file or the working directory for stdin. Remote images remain placeholders.
+
+## Tests
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
+python3 tests/terminal_smoke.py
+python3 tests/browser_smoke.py
+```
+
+Set `MDR_BIN` to choose a binary for the optional end-to-end checks. Terminal tests use the Python standard library. Browser tests need Playwright and Chromium.
+
+Run `kitty --session tests/selection.kitty-session` from the project root for a two-view demo with live selection output. Use `mdr --watch demo.md` to monitor an open reader. Add `--html` to launch a browser session too.
+
+[OCR experiments](experiments/ocr/README.md) live separately from the reader.

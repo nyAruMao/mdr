@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 description = "Markdown reader for terminals and browsers with live selections"
 publish = false
-include = ["src/**", "Cargo.toml", "Cargo.lock", "README.md"]
+include = ["src/**", "Cargo.toml", "Cargo.lock", "README.md", "README.en.md"]
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

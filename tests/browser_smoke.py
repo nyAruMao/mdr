@@ -103,10 +103,73 @@ def check_terminal_launch(browser):
     assert not json.loads(subprocess.check_output([BIN, "--sessions"]))
 
 
+def check_local_links(browser):
+    root = Path(os.environ["XDG_RUNTIME_DIR"])
+    folder = root / "book"
+    (folder / "docs").mkdir(parents=True)
+    first = folder / "README.md"
+    second = folder / "docs" / "README en.md"
+    (root / "other.md").write_text("# Outside")
+    (folder / "escape.md").symlink_to(root / "other.md")
+    first.write_text("# 中文 {#start}\n\n[English](docs/README%20en.md#install) · "
+                     "[目录](#start) · [Spec](https://spec.commonmark.org/)\n\n"
+                     "[out](%2e%2e/other.md) [link](escape.md) [missing](missing.md)")
+    second.write_text("# English\n\n" + "paragraph\n\n" * 130 +
+                      "## Install\n\n[中文](../README.md#start)")
+    with reader(first) as (url, sid):
+        page = browser.new_page()
+        page.set_default_timeout(4000)
+        page.goto(url)
+        assert page.locator("article a[aria-disabled]").count() == 3
+        assert page.locator("a[data-file]").evaluate("a => getComputedStyle(a,'::after').content") == '"→"'
+        assert page.locator("a[target]").evaluate("a => getComputedStyle(a,'::after').content") == '"↗"'
+        assert page.locator("a[data-target]").count() == 1
+        assert page.request.get(url + "doc/999/").status == 404
+        page.locator("a[data-file]").click()
+        page.locator('.block.active[data-id="131"]').wait_for()
+        assert page.locator(".filename").inner_text() == second.name
+        page.keyboard.press("V")
+        page.wait_for_selector("#identifier.live")
+        selection = read_selection(sid)
+        assert selection["text"] == "Install" and selection["document"] == str(second)
+        page.keyboard.press("Escape")
+        page.keyboard.press("Backspace")
+        page.locator('.block.active[data-id="1"]').wait_for()
+        assert page.locator(".filename").inner_text() == first.name
+        assert read_selection(selection["selection_id"]) is None
+        page.go_forward()
+        page.locator("a[data-file]").click()
+        page.locator(".block.active h1").wait_for()
+        assert page.locator(".filename").inner_text() == first.name
+        page.close()
+
+    with terminal_smoke.reader(first) as frame:
+        assert "→".encode() in frame.first and "↗".encode() in frame.first
+        frame(b"jjV")
+        original = read_selection()
+        assert original["text"] == "English · 目录 · Spec", original
+        frame(b"\033")
+        frame(b"\r")
+        frame(b"V")
+        current = read_selection()
+        assert current["session_id"] == original["session_id"]
+        assert current["text"] == "Install" and current["document"] == str(second)
+        frame(b"\033")
+        frame(b"\x0fV")
+        assert read_selection()["text"] == original["text"]
+        frame(b"\033")
+        frame(b"\tV")
+        assert read_selection()["text"] == "Install"
+        frame(b"\033")
+        frame(b"jj\rV")
+        assert read_selection()["text"] == "中文"
+
+
 def check():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
         check_terminal_launch(browser)
+        check_local_links(browser)
         check_reader(browser)
         browser.close()
 

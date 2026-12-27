@@ -2,6 +2,7 @@
 use crate::{
     document::Index,
     layout::Selection,
+    links::{Document, Library},
     web::{self, BrowserRange},
 };
 use anyhow::{Result, bail, ensure};
@@ -29,35 +30,53 @@ pub enum Span {
     Terminal(Selection),
     Web(BrowserRange),
 }
-#[derive(Default)]
 struct Live {
+    active: Arc<Document>,
     sequence: Option<u64>,
     revision: u64,
     range: Option<Span>,
 }
+#[derive(Clone)]
 pub struct Session {
-    pub doc: Arc<Index>,
-    pub path: PathBuf,
-    pub base: PathBuf,
+    file: Arc<Document>,
+    pub library: Arc<Library>,
     pub sid: String,
     pub view: &'static str,
-    live: Mutex<Live>,
+    live: Arc<Mutex<Live>>,
 }
+
+impl std::ops::Deref for Session {
+    type Target = Document;
+    fn deref(&self) -> &Document {
+        &self.file
+    }
+}
+
 impl Session {
-    pub fn new(
-        doc: impl Into<Arc<Index>>,
-        path: PathBuf,
-        base: PathBuf,
-        view: &'static str,
-    ) -> Self {
+    pub fn new(doc: Index, path: PathBuf, base: PathBuf, view: &'static str) -> Self {
+        Self::view(Arc::new(Library::new(doc, path, base)), view)
+    }
+    pub fn view(library: Arc<Library>, view: &'static str) -> Self {
+        let file = library.first.clone();
+        let live = Live {
+            active: file.clone(),
+            sequence: None,
+            revision: 0,
+            range: None,
+        };
         Self {
-            doc: doc.into(),
-            path,
-            base,
+            file,
+            library,
             sid: random(6),
             view,
-            live: Mutex::default(),
+            live: Arc::new(Mutex::new(live)),
         }
+    }
+    pub fn document(&self, number: usize) -> Result<Self> {
+        Ok(Self {
+            file: self.library.open(number)?,
+            ..self.clone()
+        })
     }
     fn id(&self, l: &Live) -> Option<String> {
         l.range
@@ -72,7 +91,8 @@ impl Session {
             }
             live.sequence = sequence;
         }
-        if live.range != range {
+        if live.range != range || !Arc::ptr_eq(&self.file, &live.active) {
+            live.active = self.file.clone();
             live.revision += 1;
             live.range = range;
         }
@@ -80,28 +100,35 @@ impl Session {
     }
     fn status(&self) -> Value {
         let live = self.live.lock().unwrap();
-        json!({"session_id":self.sid,"selection_id":self.id(&live),"document":self.path,"view":self.view})
+        json!({"session_id":self.sid,"selection_id":self.id(&live),"document":live.active.path,"view":self.view})
     }
     pub fn read(&self, requested: Option<&str>, context: bool) -> Option<Value> {
-        let (id, range) = {
+        let (id, range, active) = {
             let live = self.live.lock().unwrap();
             let id = self.id(&live)?;
             if requested.is_some_and(|s| s != self.sid && s != id) {
                 return None;
             }
-            (id, live.range.clone()?)
+            (
+                id,
+                live.range.clone()?,
+                Self {
+                    file: live.active.clone(),
+                    ..self.clone()
+                },
+            )
         };
         let (text, first, last) = match range {
-            Span::Terminal(sel) => sel.extract(self)?,
-            Span::Web(sel) => web::extract(&self.doc, sel)?,
+            Span::Terminal(sel) => sel.extract(&active)?,
+            Span::Web(sel) => web::extract(&active.doc, sel)?,
         };
-        let start = self.doc.blocks[first].1;
-        let stop = self.doc.blocks[last].2;
-        let mut result = json!({"session_id":self.sid,"selection_id":id,"document":self.path,
+        let start = active.doc.blocks[first].1;
+        let stop = active.doc.blocks[last].2;
+        let mut result = json!({"session_id":self.sid,"selection_id":id,"document":active.path,
             "view":self.view,"first_block":first,"last_block":last,"start_line":start+1,"end_line":stop});
         result["text"] = Value::String(text);
         if context {
-            result["markdown"] = Value::String(self.doc.source(start, stop).into());
+            result["markdown"] = Value::String(active.doc.source(start, stop).into());
         }
         (self.id(&self.live.lock().unwrap()).as_ref() == Some(&id)).then_some(result)
     }

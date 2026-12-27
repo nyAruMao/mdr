@@ -1,5 +1,6 @@
 mod document;
 mod layout;
+mod links;
 mod math;
 mod pager;
 mod picture;

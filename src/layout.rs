@@ -3,10 +3,10 @@ mod table;
 
 use crate::{
     document::alt_text,
+    links::{external, relative},
     math,
     picture::{self, Bounds, Picture},
     session::Session,
-    web::external,
 };
 use pulldown_cmark::{Event, Tag, TagEnd};
 use std::{
@@ -50,17 +50,20 @@ pub fn truncate(s: &str, cols: usize) -> &str {
     }
     s
 }
-const BOLD: u8 = 1;
-const DIM: u8 = 2;
-const EM: u8 = 4;
-const UNDER: u8 = 8;
-const STRIKE: u8 = 16;
-const CYAN: u8 = 32;
-const INVERT: u8 = 64;
+const BOLD: u16 = 1;
+const DIM: u16 = 2;
+const EM: u16 = 4;
+const UNDER: u16 = 8;
+const STRIKE: u16 = 16;
+const CYAN: u16 = 32;
+const INVERT: u16 = 64;
+const WEB: u16 = 128;
+const FILE: u16 = 256;
+const DECORATION: u16 = 512;
 
 #[derive(Default, Clone, PartialEq)]
 struct Style {
-    attrs: u8,
+    attrs: u16,
     link: Option<Arc<str>>,
 }
 #[derive(Clone)]
@@ -113,9 +116,9 @@ impl Row {
         }
         let mut last = previous
             .filter(|_| self.soft)
-            .and_then(|r| r.cells().last())
+            .and_then(|r| r.content_cells().last())
             .map_or(0, |(_, g, _)| class(g));
-        self.cells().filter_map(move |(x, g, _)| {
+        self.content_cells().filter_map(move |(x, g, _)| {
             let kind = class(g);
             let start = kind > 0 && (kind == 3 || kind != last);
             last = kind;
@@ -132,14 +135,19 @@ impl Row {
                 Some((start, g, style))
             })
     }
+    // Link indicators have screen coordinates for mouse hits but do not
+    // participate in keyboard motions or become part of selected text.
+    fn content_cells(&self) -> impl Iterator<Item = (usize, &str, &Style)> {
+        self.cells().filter(|(_, _, s)| s.attrs & DECORATION == 0)
+    }
     pub fn snap(&self, x: usize) -> usize {
-        self.cells()
+        self.content_cells()
             .take_while(|(n, _, _)| *n <= x)
             .last()
             .map_or(0, |t| t.0)
     }
     pub fn next_col(&self, x: usize) -> usize {
-        self.cells()
+        self.content_cells()
             .find(|t| t.0 > x)
             .map_or_else(|| self.snap(x), |t| t.0)
     }
@@ -154,7 +162,7 @@ impl Row {
         self.runs
             .iter()
             .filter_map(|r| r.style.link.clone())
-            .filter(|s| s.starts_with('#') || external(s))
+            .filter(|s| s.starts_with('#') || external(s) || relative(s).is_some())
     }
     pub fn draw(&self, out: &mut String, style: bool, highlight: Option<(usize, usize)>) {
         let mut active = 0;
@@ -185,6 +193,8 @@ impl Row {
                     (UNDER, 4),
                     (STRIKE, 9),
                     (CYAN, 36),
+                    (WEB, 35),
+                    (FILE, 34),
                     (INVERT, 7),
                 ] {
                     if flags & flag != 0 {
@@ -350,8 +360,16 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                     }
                     Tag::Link { dest_url, .. } => {
                         let url = clean(&dest_url).replace('\n', "");
+                        lines.style.attrs |= if external(&url) {
+                            UNDER | WEB
+                        } else if url.starts_with('#') {
+                            UNDER | CYAN
+                        } else if relative(&url).is_some() {
+                            UNDER | FILE
+                        } else {
+                            DIM
+                        };
                         lines.style.link = Some(url.into());
-                        lines.style.attrs |= UNDER | CYAN;
                     }
                     Tag::BlockQuote(_) => quotes += 1,
                     Tag::Paragraph if quotes > 0 => lines.text(&"│ ".repeat(quotes)),
@@ -373,8 +391,7 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                 }
             }
             Event::End(t) => {
-                let link = lines.style.link.clone();
-                lines.style = stack.pop().unwrap_or_default();
+                let finished = std::mem::replace(&mut lines.style, stack.pop().unwrap_or_default());
                 match t {
                     TagEnd::List(_) => {
                         lists.pop();
@@ -390,11 +407,21 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                     }
                     TagEnd::Item | TagEnd::Paragraph | TagEnd::Heading(_) => lines.flush(),
                     TagEnd::Link => {
-                        if let Some(href) = link
-                            && !href.is_empty()
-                            && !(cfg.style && (external(&href) || href.starts_with('#')))
-                        {
-                            lines.text(&format!(" ({href})"))
+                        if let Some(href) = finished.link.as_ref().filter(|s| !s.is_empty()) {
+                            if !cfg.style || finished.attrs & (WEB | FILE | CYAN) == 0 {
+                                lines.text(&format!(" ({href})"))
+                            } else if finished.attrs & (WEB | FILE) != 0
+                                && lines.current.width < cfg.width
+                            {
+                                let arrow = if finished.attrs & WEB != 0 {
+                                    "↗"
+                                } else {
+                                    "→"
+                                };
+                                let mut marker = finished;
+                                marker.attrs |= DECORATION;
+                                lines.current.append(arrow, arrow.width(), &marker);
+                            }
                         }
                     }
                     _ => {}
@@ -547,7 +574,7 @@ impl Selection {
                 if let Some(g) = &line.graphic {
                     text.push_str(&g.label)
                 } else {
-                    for (n, c, _) in line.cells() {
+                    for (n, c, _) in line.content_cells() {
                         if (lo..=hi).contains(&n) {
                             text.push_str(c)
                         }

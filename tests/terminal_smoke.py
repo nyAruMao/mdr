@@ -125,7 +125,7 @@ def check(temp):
         assert query("--selection")["text"] == "326"
     with reader(ROOT / "demo.md", "--images", "kitty") as frame:
         assert b"TOC" in frame(b"t")
-        assert b"\033_Ga=t" in frame(b"jj")
+        assert b"\033_Ga=t" in (frame(b"j") + frame(b"j"))
         frame(b"t")
         assert b"\033_Ga=t" in frame(b"G")
     path.write_text("# First\n\nalpha beta\n\n" + "body\n\n" * 30 + "## Last")
