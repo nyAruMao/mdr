@@ -163,8 +163,41 @@ async function renderNext() {
   }
 }
 
+// Some engines round the radical glyph and its overbar separately. Keep the
+// native layout and semantics, but paint one contour over the reserved space.
+let canJoinRoots;
+function joinRoots(chunk) {
+  if (canJoinRoots === false) return;
+  for (const root of chunk.querySelectorAll("msqrt, mroot")) {
+    const element = tag => document.createElementNS(root.namespaceURI, tag);
+    const row = element("mrow"), base = element("mrow"), sign = element("mspace");
+    row.classList.add("radical");
+    sign.setAttribute("aria-hidden", "true");
+    // One anchor for the whole radicand, even when it starts with another
+    // root. The second child of mroot (its index) stays outside the anchor.
+    if (root.localName === "msqrt") base.append(...root.childNodes);
+    else base.append(root.firstElementChild);
+    root.prepend(base);
+    root.before(row);
+    row.append(root, sign);
+
+    if (canJoinRoots === undefined) {
+      // Check once on the first real root. CSS support alone doesn't mean
+      // absolute positioning works on MathML elements in this browser.
+      const box = sign.getBoundingClientRect();
+      canJoinRoots = box.width > 0 && box.height > 0;
+      if (!canJoinRoots) {
+        base.replaceWith(...base.childNodes);
+        row.replaceWith(root);
+        return;
+      }
+    }
+  }
+}
+
 function register(index) {
   mounted.add(index);
+  joinRoots(chunks[index]);
   // Keep the indexed outline labels. Rendered text drops image alt text
   // and concatenates MathML operands when a chunk is mounted.
   for (const block of chunks[index].children) {

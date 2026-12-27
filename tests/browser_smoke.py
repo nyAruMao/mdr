@@ -1,5 +1,6 @@
 """Optional end-to-end check with Playwright and a locally installed Chromium."""
 
+from base64 import b64encode
 import os
 from time import monotonic
 from pathlib import Path
@@ -235,6 +236,62 @@ def check_inline_math(browser):
         page.close()
 
 
+def check_radicals(browser):
+    doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "roots.md"
+    sample = r"$y=\sqrt{x}$ 和 $\sqrt[3]{\sqrt[12]{1+x}}$"
+    doc.write_text(sample + "\n\n" + r"$$\sqrt{\frac{a}{b}}$$")
+    with reader(doc) as (url, sid):
+        page = browser.new_page(device_scale_factor=2, color_scheme="light")
+        page.set_default_timeout(4000)
+        page.goto(url)
+        page.evaluate("() => document.fonts.ready")
+        first = page.locator("article p").first
+        root = first.locator("msqrt").first
+        # Check the actual ink across the joint, including fractional line
+        # positions. The bounding boxes can agree even with a broken overbar.
+        for size, dy in [(18, 0), (18, .5), (24, .25), (36, .5)]:
+            first.evaluate("""(p, [size, dy]) => {
+                p.style.cssText = 'position:relative; font-size:' + size + 'px; top:' + dy + 'px';
+            }""", [size, dy])
+            png = b64encode(root.screenshot()).decode()
+            top = root.evaluate("""async (root, png) => {
+                const img = new Image();
+                img.src = 'data:image/png;base64,' + png;
+                await img.decode();
+                const canvas = document.createElement("canvas");
+                canvas.width = img.width;
+                canvas.height = img.height;
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(img, 0, 0);
+                const start = Math.floor(root.getBoundingClientRect().left);
+                const base = root.firstElementChild.getBoundingClientRect().left;
+                const joint = Math.round((base - start) * devicePixelRatio);
+                const ink = ctx.getImageData(joint - 2, 0, 9, img.height).data;
+                return Array.from({length: 9}, (_, x) => {
+                    for (let y = 0; y < img.height; y++)
+                        if (ink[4 * (9 * y + x)] < 165) return y;
+                    return -1;
+                });
+            }""", png)
+            assert min(top) >= 0 and max(top) - min(top) <= 1, (size, dy, top)
+        assert page.locator("msqrt, mroot").evaluate_all("""roots => roots.length === 4 &&
+            roots.every(root => {
+                const sign = root.nextElementSibling.getBoundingClientRect();
+                const base = root.firstElementChild.getBoundingClientRect();
+                return sign.left < base.left && sign.top < base.top && sign.right >= base.right;
+            })""")
+        first.evaluate("p => getSelection().selectAllChildren(p)")
+        page.wait_for_selector("#identifier.live")
+        assert read_selection(sid)["text"] == sample
+        # Without a drawable contour, keep the original MathML intact.
+        page.emulate_media(forced_colors="active")
+        page.reload()
+        assert page.locator(".radical").count() == 0
+        assert page.locator("msqrt, mroot").count() == 4
+        assert first.locator("msqrt > mi").text_content() == "x"
+        page.close()
+
+
 def check():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
@@ -242,6 +299,7 @@ def check():
         check_local_links(browser)
         check_outline(browser)
         check_inline_math(browser)
+        check_radicals(browser)
         check_reader(browser)
         browser.close()
 

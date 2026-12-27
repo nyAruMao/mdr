@@ -124,6 +124,31 @@ td .math-inline, th .math-inline { white-space: nowrap }
   font-display: swap;
 }
 math { font-family: "mdr math", "STIX Two Math", "Cambria Math", math }
+/* Keep native roots for printing, forced colors and engines without anchors.
+   A single outline joins the hook and bar at every font size and zoom level. */
+.radical > mspace { display: none }
+@media screen and (forced-colors: none) {
+  @supports (anchor-scope: --radicand) and (color: rgb(from currentColor r g b / 0)) {
+    .radical { position: relative; anchor-scope: --radicand }
+    /* Suppress just the native sign. Preserve the inherited color of links,
+       the index and the radicand, including on theme changes. */
+    .radical > :first-child { color: rgb(from currentColor r g b / 0) }
+    .radical > :first-child > * { color: rgb(from currentColor r g b / 1) }
+    .radical > :first-child > :first-child { anchor-name: --radicand }
+    .radical > mspace {
+      position: absolute; display: block; pointer-events: none; user-select: none;
+      top: max(.084em, calc(anchor(--radicand top, .24em) - .146em));
+      left: max(0px, calc(anchor(--radicand left, .84em) - .84em));
+      right: max(0px, calc(anchor(--radicand right, .2em) - .06em));
+      bottom: 0; background: currentColor;
+      /* STIX Two Math uses a .068em radical rule. Keep the foot the same
+         size while the ascending stroke stretches over tall expressions. */
+      clip-path: polygon(.02em calc(100% - .43em), .2em calc(100% - .53em),
+        .365em calc(100% - .205em), .67em 0, 100% 0, 100% .068em, .72em .068em,
+        .4em 100%, .325em 100%, .14em calc(100% - .445em), .04em calc(100% - .39em));
+    }
+  }
+}
 ::selection { background: var(--select); color: var(--ink) }
 footer { bottom: 0; height: 50px; border-top: 1px solid var(--rule); justify-content: space-between;
   color: var(--muted); font-size: 13px }
