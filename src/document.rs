@@ -170,6 +170,7 @@ impl Index {
         let mut suffixes = HashMap::new();
         let mut depth = 0;
         let mut heading: Option<(usize, String, String)> = None;
+        let mut anchor_text = String::new();
         let mut chunk_start = 0;
         for (event, range) in parser.into_offset_iter() {
             let mut kind = match event {
@@ -191,7 +192,7 @@ impl Index {
                             title.truncate(title.len() - key.len() - 4);
                             key
                         } else {
-                            slug(&title)
+                            slug(&anchor_text)
                         };
                         let mut anchor = base.clone();
                         let num = suffixes.entry(base.clone()).or_insert(0usize);
@@ -207,12 +208,22 @@ impl Index {
                 Event::Text(s) | Event::Code(s) => {
                     if let Some((_, _, title)) = &mut heading {
                         title.push_str(&s);
+                        anchor_text.push_str(&s);
+                    }
+                    continue;
+                }
+                // Show literal inline markup (including C++ <T>) in the
+                // outline, but keep existing fragment IDs markup-free.
+                Event::InlineHtml(s) => {
+                    if let Some((_, _, title)) = &mut heading {
+                        title.push_str(&s);
                     }
                     continue;
                 }
                 Event::SoftBreak | Event::HardBreak => {
                     if let Some((_, _, title)) = &mut heading {
                         title.push(' ');
+                        anchor_text.push(' ');
                     }
                     continue;
                 }
@@ -224,6 +235,7 @@ impl Index {
                     match tag {
                         Tag::Paragraph => "paragraph",
                         Tag::Heading { level, .. } => {
+                            anchor_text.clear();
                             heading = Some((blocks.len(), level.to_string(), String::new()));
                             "heading"
                         }
@@ -559,7 +571,10 @@ pub fn alt_text<'a>(events: &mut impl Iterator<Item = Event<'a>>) -> String {
                     break;
                 }
             }
-            Event::Text(s) | Event::Code(s) | Event::InlineMath(s) => out.push_str(&s),
+            Event::Text(s) | Event::Code(s) | Event::InlineHtml(s) | Event::InlineMath(s) => {
+                out.push_str(&s)
+            }
+            Event::SoftBreak | Event::HardBreak => out.push(' '),
             _ => {}
         }
     }

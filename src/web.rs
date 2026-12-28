@@ -545,6 +545,18 @@ mod tests {
         assert!(!fragment(&s, false, 0).contains("<img "));
     }
     #[test]
+    fn angle_brackets_in_labels_remain_literal() {
+        let image = "![std::shared_ptr<T>](waves.png)";
+        let s = sample(&format!("# Box<T>\n\n{image}"));
+        assert_eq!(s.doc.resolve("#box"), Some(0));
+        assert_eq!(s.doc.literal(1), image);
+        assert!(page(&s, true).contains(">Box&lt;T&gt;</button>"));
+        let body = fragment(&s, true, 0);
+        assert!(body.contains(r#"alt="std::shared_ptr&lt;T&gt;""#));
+        assert!(!body.contains("<T>"));
+        assert!(fragment(&s, false, 0).contains("[图片 · std::shared_ptr&lt;T&gt;]"));
+    }
+    #[test]
     fn bad_math() {
         let s = sample(r"$$\frac{x}$$");
         assert!(fragment(&s, false, 0).contains(r"<code>$$\frac{x}$$</code>"));
