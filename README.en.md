@@ -103,7 +103,7 @@ The terminal caches up to twice the viewport height plus four blocks. The browse
 
 | Keys | Action |
 | --- | --- |
-| `j` / `k`, arrows | Move down or up a line, skipping images in one step |
+| `j` / `k`, arrows | Move down or up one row, including within images |
 | `h` / `l` | Move left or right |
 | `w` / `b` | Next or previous word start |
 | `0` / `$` | Start or end of line |
@@ -135,6 +135,8 @@ $$
 Simple formulas use Unicode, including common Greek letters, fractions, sums and matrices. Complex display math can use transparent PNGs rendered by latex-rust with STIX Two Math. Layout stays at 10 pt while output resolution follows the terminal cell height. In cases, outer fractions use display style unless explicitly compact. Unsupported input falls back to text or source.
 
 `--images auto` detects Kitty. `--images kitty` forces Kitty graphics. `--images off` uses placeholders and disables graphics. Local image paths resolve relative to the current file or the working directory for stdin. Remote images remain placeholders.
+
+Images are centered in the space left after the outline and any list or quote indentation. Scrolling shows just the visible part of each image. The cursor and selection markers stay to its left. Selecting any number of rows of one image returns its Markdown reference once.
 
 ## Tests
 

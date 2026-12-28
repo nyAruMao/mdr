@@ -20,7 +20,7 @@ pub(super) fn render(
     let mut record = Vec::new();
     let mut widths = vec![1; align.len()];
     let unwrapped = super::Config {
-        width: usize::MAX / 4,
+        width: super::Config::UNBOUNDED_WIDTH,
         ..out.cfg
     };
     while let Some(event) = events.next() {

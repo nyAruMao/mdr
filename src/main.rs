@@ -119,7 +119,7 @@ fn run() -> Result<()> {
     let mut cfg = pager::measure(tty && !args.no_style, images);
     if !args.html && (args.plain || stdin || !tty || !io::stdin().is_terminal()) {
         if !tty {
-            cfg.width = usize::MAX / 4;
+            cfg.width = layout::Config::UNBOUNDED_WIDTH;
         }
         layout::print(&state, cfg)?;
         return Ok(());

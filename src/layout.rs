@@ -27,6 +27,8 @@ pub struct Config {
     pub style: bool,
 }
 impl Config {
+    pub const UNBOUNDED_WIDTH: usize = usize::MAX / 4;
+
     pub fn bounds(&self, indent: usize) -> Bounds {
         Bounds {
             cols: self.width.saturating_sub(indent),
@@ -128,7 +130,12 @@ pub struct Row {
 }
 impl Row {
     pub fn inset(&self) -> usize {
-        self.margin.width + self.panel_inset() + self.graphic.as_ref().map_or(0, |g| g.indent)
+        self.cursor_col(0) + self.graphic.as_ref().map_or(0, |g| g.indent)
+    }
+    pub fn cursor_col(&self, col: usize) -> usize {
+        // The Kitty placement covers the terminal cursor. Keep it in the
+        // first text column beside the image, after any list or quote prefix.
+        self.margin.width + self.panel_inset() + col
     }
     fn append(&mut self, text: &str, w: usize, style: &Style) {
         if self.runs.last().is_none_or(|r| r.style != *style) {
@@ -217,6 +224,9 @@ impl Row {
     }
     pub fn draw(&self, out: &mut String, style: bool, highlight: Option<(usize, usize)>) {
         out.push_str(self.margin.text());
+        if self.graphic.is_some() && style && highlight.is_some() {
+            out.push_str("\x1b[7m \x1b[0m");
+        }
         if let Some(panel) = &self.panel {
             if style {
                 return self.draw_code(out, panel, highlight);
@@ -464,9 +474,18 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                 let label = format!("![{alt}]({src})");
                 if cfg.images
                     && let Some(pic) = picture::local(&s.base, &src)
-                        .and_then(|img| cfg.bounds(lines.current.margin.width).fit(img, false))
+                        // Reserve a cell at the left for the cursor, matching
+                        // the column reserved at the terminal's right edge.
+                        .and_then(|img| cfg.bounds(lines.current.margin.width + 1).fit(img, false))
                 {
-                    lines.graphic(pic, 0, label);
+                    // Leave piped output unpadded. In a terminal the final
+                    // column is reserved, so round an odd gap to the right.
+                    let indent = if cfg.width == Config::UNBOUNDED_WIDTH {
+                        0
+                    } else {
+                        (lines.width() - pic.cols).div_ceil(2)
+                    };
+                    lines.graphic(pic, indent, label);
                 } else {
                     let first = lines.rows.len();
                     let kind = if cfg.images {

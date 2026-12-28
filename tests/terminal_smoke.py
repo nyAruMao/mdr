@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import struct
 import subprocess
@@ -64,6 +65,37 @@ def reader(path, *args):
             process.wait()
         os.close(master)
         os.close(slave)
+
+
+def check_image_scroll(temp):
+    # The 50x10 PTY has nine content rows. At 10x20 px per cell waves.png
+    # fills 48x8 cells, leaving a one-column gutter on each side.
+    path = Path(temp) / "scroll.md"
+    picture = f"![waves]({ROOT / 'waves.png'})"
+    path.write_text("before\n" * 9 + picture + "\nafter" * 9)
+    placement = re.compile(rb"\033\[(\d+);2H\033_Ga=p,i=(\d+),p=1,y=(\d+),h=(\d+),c=48,r=(\d+),C=1")
+    with reader(path, "--images", "kitty") as frame:
+        assert b"\033_Ga=t" not in frame.first
+        frame(b"j" * 8, b"\033[9;1H\033[?25h")
+        image_id = None
+        # Check the bottom crop as the picture enters, then the top crop as
+        # it leaves. Only the first visible row should require a PNG upload.
+        for step in range(1, 17):
+            out = frame(b"j")
+            assert out.count(b"\033_Ga=t") == (step == 1)
+            match = placement.search(out)
+            assert match, out[-320:]
+            screen, ident, top, height, rows = map(int, match.groups())
+            if step == 1:
+                image_id = ident
+            assert ident == image_id
+            assert screen == max(1, 10 - step)
+            assert top == max(0, step - 9) * 20
+            assert rows == min(step, 8, 17 - step) and height == rows * 20
+            assert b"\033[9;1H\033[?25h" in out
+        out = frame(b"j")
+        assert f"\033_Ga=d,d=I,i={image_id},".encode() in out
+        assert b"\033_Ga=p" not in out
 
 
 def check(temp):
@@ -144,6 +176,12 @@ def check(temp):
     path.write_text(f"> [{picture}](#end)\n\n# End\n")
     for mode, y in [("kitty", 2), ("off", 1)]:
         with reader(path, "--images", mode) as frame:
+            if mode == "kitty":
+                for x in (3, 50):
+                    frame(mouse(0, x, y) + mouse(0, x, y, True))
+                    frame(b"V")
+                    assert query("--selection")["first_block"] == 0
+                    frame(b"\033")
             frame(mouse(0, 5, y) + mouse(32, 12, y) + mouse(0, 12, y, True))
             item = query("--selection")
             assert item["text"] == picture and item["first_block"] == 0
@@ -174,5 +212,6 @@ def check(temp):
 if __name__ == "__main__":
     with TemporaryDirectory() as temp:
         os.environ["XDG_RUNTIME_DIR"] = temp
+        check_image_scroll(temp)
         check(temp)
     print("Terminal mouse, selection, graphics and restore checks passed.")
