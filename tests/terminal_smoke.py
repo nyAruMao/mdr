@@ -123,6 +123,21 @@ def check(temp):
         frame(b"\033")
         frame(mouse(0, 9, 3) + mouse(32, 11, 3) + mouse(0, 11, 3, True))
         assert query("--selection")["text"] == "326"
+    # Wrapping a long table cell must keep the underline and click target
+    # across both spaces of the title, stopping after the link marker.
+    book = Path(temp) / "book.md"
+    book.write_text("# Book")
+    path.write_text("|Title|N|\n|---|---|\n|[Effective Modern C++](book.md) · " + "more " * 8 + "|1|")
+    with reader(path) as frame:
+        assert b"Effective Modern C++" in frame.first
+        for x in (10, 17):
+            frame(mouse(0, x, 3))
+            frame(mouse(0, x, 3, True))
+            assert query("--sessions")[0]["document"] == str(book)
+            frame(b"\x0f")
+        frame(mouse(0, 22, 3))
+        frame(mouse(0, 22, 3, True))
+        assert query("--sessions")[0]["document"] == str(path)
     # A drag within one graphic row must not fire its link.
     path = Path(temp) / "linked-image.md"
     picture = f"![plot]({ROOT / 'waves.png'})"

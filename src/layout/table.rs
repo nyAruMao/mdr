@@ -127,7 +127,7 @@ fn stacked(out: &mut Lines, header: &[Cell], records: &[Vec<Cell>]) {
     }
 }
 
-fn wrap(cell: &[Row], width: usize) -> Cow<'_, [Row]> {
+fn wrap<'a>(cell: &'a [Row], width: usize) -> Cow<'a, [Row]> {
     if cell.iter().all(|line| line.width <= width) {
         return Cow::Borrowed(cell);
     }
@@ -135,6 +135,7 @@ fn wrap(cell: &[Row], width: usize) -> Cow<'_, [Row]> {
     for line in cell {
         let mut current = Row::default();
         let mut spaces = 0;
+        let mut pending = Vec::new();
         for run in &line.runs {
             // A link marker must never occupy a wrapped row of its own.
             if run.style.attrs & DECORATION != 0
@@ -142,9 +143,10 @@ fn wrap(cell: &[Row], width: usize) -> Cow<'_, [Row]> {
             {
                 continue;
             }
-            let mut put = |word: &str| {
+            let mut put = |word: &'a str| {
                 if word.bytes().all(|b| b == b' ') {
                     spaces += word.len();
+                    pending.push((word, &run.style));
                     return;
                 }
                 // Delay spaces so wrapping does not leave an extra blank
@@ -152,9 +154,14 @@ fn wrap(cell: &[Row], width: usize) -> Cow<'_, [Row]> {
                 if current.width > 0 && current.width + spaces + word.width() > width {
                     lines.push(std::mem::take(&mut current));
                 }
-                if current.width > 0 && spaces > 0 {
-                    current.append(&" ".repeat(spaces), spaces, &Style::default());
+                // A gap inside a link shares its underline and hit target.
+                // Spaces outside it can have a different style, even adjacent ones.
+                if current.width > 0 {
+                    for &(gap, style) in &pending {
+                        current.append(gap, gap.len(), style);
+                    }
                 }
+                pending.clear();
                 spaces = 0;
                 for g in word.graphemes(true) {
                     let w = g.width();
@@ -240,7 +247,7 @@ mod tests {
         layout::{self, Config},
     };
 
-    fn lines(text: &str, width: usize) -> Vec<String> {
+    fn render_rows(text: &str, width: usize) -> Vec<Row> {
         let doc = Session::new(
             Index::build(text.into(), 64),
             "table.md".into(),
@@ -255,6 +262,10 @@ mod tests {
             style: true,
         };
         layout::render(&doc, 0, cfg)
+    }
+
+    fn lines(text: &str, width: usize) -> Vec<String> {
+        render_rows(text, width)
             .iter()
             .map(|line| {
                 let mut output = String::new();
@@ -308,6 +319,23 @@ mod tests {
         assert_eq!(rows[0], "名字 │ 例子");
         assert_eq!(rows[3], "数量 │ 1000");
         assert_eq!(rows[5], "名字 │ test");
+    }
+
+    #[test]
+    fn wrapping_keeps_link_spaces_but_not_the_separator_clickable() {
+        let table = "|Book|\n|---|\n|[Effective Modern C++](https://example.org) · more text|";
+        let rows = render_rows(table, 24);
+        let first = &rows[2];
+        let mut ansi = String::new();
+        first.draw(&mut ansi, true, None);
+        assert!(ansi.contains("Effective Modern C++"));
+        for col in [9, 16] {
+            assert_eq!(
+                first.screen_link(col).as_deref(),
+                Some("https://example.org")
+            );
+        }
+        assert_eq!(first.screen_link(21), None);
     }
 
     #[test]
