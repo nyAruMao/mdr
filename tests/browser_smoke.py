@@ -196,6 +196,36 @@ def check_outline(browser):
             page.close()
 
 
+def check_punctuation(browser):
+    doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "punctuation.md"
+    prose = "It’s “C++” — don’t replace \"quotes\" or 'x'. 中文的“引号”、省略号……"
+    code = """std::string s = "It's C++"; // a != b && ptr->get() < 'x'"""
+    doc.write_text(f"{prose}\n\n~~~cpp\n{code}\n~~~")
+    with reader(doc) as (url, sid):
+        page = browser.new_page()
+        page.set_default_timeout(3000)
+        page.goto(url)
+        paragraph = page.locator("article p")
+        assert paragraph.text_content() == prose
+        assert "".join(paragraph.locator(".cjk").all_text_contents()) == "中文的“引号”省略号……"
+        assert page.locator("pre code").text_content() == code + "\n"
+        # Check what the browser actually typesets. The same U+2019 can
+        # occupy a full em in a CJK font, visibly splitting contractions.
+        em = paragraph.evaluate("""async p => {
+            await document.fonts.ready;
+            const range = document.createRange(), text = p.firstChild;
+            const pos = text.data.indexOf("’");
+            range.setStart(text, pos);
+            range.setEnd(text, pos + 1);
+            return range.getBoundingClientRect().width / parseFloat(getComputedStyle(p).fontSize);
+        }""")
+        assert 0 < em < .5, em
+        paragraph.evaluate("p => getSelection().selectAllChildren(p)")
+        page.wait_for_selector("#identifier.live")
+        assert read_selection(sid)["text"] == prose
+        page.close()
+
+
 def check_inline_math(browser):
     doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "inline.md"
     sample = r"文字 0123 $0123$ text $x_i^2$、$x = \sqrt{2}$ 和 $y = \frac{1}{1+x^2}$。"
@@ -298,6 +328,7 @@ def check():
         check_terminal_launch(browser)
         check_local_links(browser)
         check_outline(browser)
+        check_punctuation(browser)
         check_inline_math(browser)
         check_radicals(browser)
         check_reader(browser)

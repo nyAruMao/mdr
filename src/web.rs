@@ -8,14 +8,14 @@ use crate::{
     session::{self, Session, Span},
 };
 use anyhow::Result;
-use pulldown_cmark::{Event, Tag, TagEnd, html};
+use pulldown_cmark::{CowStr, Event, Tag, TagEnd, html};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
     io::{Read, Write},
     process::{Command, Stdio},
-    sync::{Arc, OnceLock, atomic::Ordering},
+    sync::{Arc, LazyLock, OnceLock, atomic::Ordering},
     thread,
     time::Duration,
 };
@@ -105,6 +105,38 @@ fn code_block(language: &str, source: &str) -> String {
     out
 }
 
+// Curly quotes, dashes and ellipses share code points across scripts. Keep
+// CJK punctuation with its neighbours without widening English contractions
+// in the same paragraph. Leave the text and its HTML escaping to pulldown.
+const SHARED_MARKS: [char; 6] = ['“', '”', '‘', '’', '…', '—'];
+
+fn prose(text: CowStr<'static>, out: &mut Vec<Event<'static>>) {
+    static RUN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}“”‘’…—]+").unwrap()
+    });
+    let mut start = 0;
+    for run in RUN.find_iter(&text) {
+        let part = run.as_str();
+        if !part.contains(SHARED_MARKS)
+            || (part.trim_matches(SHARED_MARKS).is_empty() && !matches!(part, "……" | "——"))
+        {
+            continue;
+        }
+        if start < run.start() {
+            out.push(Event::Text(text[start..run.start()].to_owned().into()));
+        }
+        out.push(Event::InlineHtml(r#"<span class="cjk">"#.into()));
+        out.push(Event::Text(part.to_owned().into()));
+        out.push(Event::InlineHtml("</span>".into()));
+        start = run.end();
+    }
+    if start == 0 {
+        out.push(Event::Text(text));
+    } else if start < text.len() {
+        out.push(Event::Text(text[start..].to_owned().into()));
+    }
+}
+
 fn fragment(state: &Session, images: bool, chunk: usize) -> String {
     let mut out = String::new();
     for i in state.doc.range(chunk) {
@@ -114,6 +146,10 @@ fn fragment(state: &Session, images: bool, chunk: usize) -> String {
             // Source HTML never becomes markup. All links and images use
             // the reader's own allowlist instead of default HTML rendering.
             let item = match e {
+                Event::Text(t) if t.contains(SHARED_MARKS) => {
+                    prose(t, &mut safe);
+                    continue;
+                }
                 Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
                 Event::Start(Tag::CodeBlock(kind)) => {
                     let (lang, source) = code::block(kind, &mut events);

@@ -43,8 +43,14 @@ nav h2 { padding: 6px 14px 15px }
   padding: 9px 14px; overflow-wrap: anywhere }
 #outline .sub { padding-left: 26px }
 #outline button.current { color: var(--accent); background: var(--wash); font-weight: 600 }
-article { min-width: 0; outline: none; font: 18px/1.9 Georgia, "Noto Serif CJK SC", serif;
+/* A CJK face can give the apostrophe in “it’s” a full em when Georgia is absent. */
+article { min-width: 0; outline: none;
+  font: 18px/1.9 Georgia, "Noto Serif", "Liberation Serif", "Times New Roman",
+    "DejaVu Serif", "Noto Serif CJK SC", serif;
   overflow-wrap: anywhere; padding-bottom: calc(12vh + 130px) }
+article .cjk { font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", SimSun, serif }
+article :is(h1, h2, h3, h4, th) .cjk {
+  font-family: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif }
 article > section { display: flow-root }
 .block { position: relative; margin: 1.15em 0; scroll-margin: max(22vh, 72px) 0 }
 .block:first-child, .block:first-child > :first-child { margin-top: 0 }
