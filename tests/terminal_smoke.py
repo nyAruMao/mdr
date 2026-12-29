@@ -98,6 +98,24 @@ def check_image_scroll(temp):
         assert b"\033_Ga=p" not in out
 
 
+def check_formula_center(temp):
+    path = Path(temp) / "math.md"
+    formula = r"$$\sqrt[3]{x}$$"
+    path.write_text("# Math\n\n" + formula)
+    placement = re.compile(rb"\033\[3;(\d+)H\033_Ga=p,[^\033]*,c=(\d+),r=")
+    with reader(path, "--images", "kitty") as frame:
+        # Opening the outline takes 19 of the 50 terminal columns.
+        for output, sidebar in [(frame.first, 0), (frame(b"t"), 19), (frame(b"t"), 0)]:
+            match = placement.search(output)
+            assert match, output[-320:]
+            column, width = map(int, match.groups())
+            left = column - 1 - sidebar
+            right = 50 - (column - 1 + width)
+            assert min(left, right) > 0 and abs(left - right) <= 1
+        frame(b"jjV")
+        assert query("--selection")["text"] == formula
+
+
 def check(temp):
     path = Path(temp) / "mouse.md"
     path.write_text("你👩‍💻好 hello\n\n[链接](#end)\n\n" +
@@ -213,5 +231,6 @@ if __name__ == "__main__":
     with TemporaryDirectory() as temp:
         os.environ["XDG_RUNTIME_DIR"] = temp
         check_image_scroll(temp)
+        check_formula_center(temp)
         check(temp)
     print("Terminal mouse, selection, graphics and restore checks passed.")

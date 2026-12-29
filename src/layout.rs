@@ -28,14 +28,6 @@ pub struct Config {
 }
 impl Config {
     pub const UNBOUNDED_WIDTH: usize = usize::MAX / 4;
-
-    pub fn bounds(&self, indent: usize) -> Bounds {
-        Bounds {
-            cols: self.width.saturating_sub(indent),
-            rows: self.height.saturating_sub(1).clamp(1, 20),
-            cell: self.cell,
-        }
-    }
 }
 pub fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -94,7 +86,6 @@ struct Run {
 pub struct Graphic {
     pub image: Arc<Picture>,
     pub offset: usize,
-    indent: usize,
     link: Option<Arc<str>>,
 }
 
@@ -122,6 +113,8 @@ pub struct Row {
     runs: Vec<Run>,
     panel: Option<Arc<panel::Panel>>,
     margin: Margin,
+    // Visual padding for the whole display block, never selected as text.
+    indent: usize,
     literal: Option<Arc<str>>,
     pub width: usize,
     pub soft: bool,
@@ -130,12 +123,16 @@ pub struct Row {
 }
 impl Row {
     pub fn inset(&self) -> usize {
-        self.cursor_col(0) + self.graphic.as_ref().map_or(0, |g| g.indent)
+        self.margin.width + self.panel_inset() + self.indent
     }
     pub fn cursor_col(&self, col: usize) -> usize {
         // The Kitty placement covers the terminal cursor. Keep it in the
         // first text column beside the image, after any list or quote prefix.
-        self.margin.width + self.panel_inset() + col
+        if self.graphic.is_some() {
+            self.margin.width
+        } else {
+            self.inset() + col
+        }
     }
     fn append(&mut self, text: &str, w: usize, style: &Style) {
         if self.runs.last().is_none_or(|r| r.style != *style) {
@@ -224,9 +221,13 @@ impl Row {
     }
     pub fn draw(&self, out: &mut String, style: bool, highlight: Option<(usize, usize)>) {
         out.push_str(self.margin.text());
-        if self.graphic.is_some() && style && highlight.is_some() {
-            out.push_str("\x1b[7m \x1b[0m");
+        if self.graphic.is_some() {
+            if style && highlight.is_some() {
+                out.push_str("\x1b[7m \x1b[0m");
+            }
+            return;
         }
+        out.extend(std::iter::repeat_n(' ', self.indent));
         if let Some(panel) = &self.panel {
             if style {
                 return self.draw_code(out, panel, highlight);
@@ -315,7 +316,7 @@ impl Lines {
         self.continuation = previous;
     }
     fn width(&self) -> usize {
-        self.cfg.width - self.current.margin.width
+        self.cfg.width - self.current.margin.width - self.current.indent
     }
     fn flush(&mut self) {
         if !self.current.runs.is_empty() {
@@ -402,14 +403,29 @@ impl Lines {
             self.current.append(&suffix, width, &style);
         }
     }
-    fn graphic(&mut self, image: Arc<Picture>, indent: usize, label: String) {
+    fn graphic_bounds(&self) -> Bounds {
+        // Match the column reserved at the right edge with a cursor gutter.
+        Bounds {
+            cols: self.width().saturating_sub(1),
+            rows: self.cfg.height.saturating_sub(1).clamp(1, 20),
+            cell: self.cfg.cell,
+        }
+    }
+    fn centered_indent(&self, cols: usize) -> Option<usize> {
+        // Piped output has no centre. In a terminal the last column is
+        // outside the layout width, so round the left padding up.
+        (self.cfg.width != Config::UNBOUNDED_WIDTH)
+            .then(|| self.width().saturating_sub(cols).div_ceil(2))
+    }
+    fn graphic(&mut self, image: Arc<Picture>, label: String) {
         self.flush();
+        let indent = self.centered_indent(image.cols).unwrap_or(0);
         let label: Arc<str> = label.into();
         for offset in 0..image.rows {
+            self.current.indent = indent;
             self.current.literal = Some(label.clone());
             self.current.graphic = Some(Graphic {
                 image: image.clone(),
-                indent,
                 offset,
                 link: self.style.link.clone(),
             });
@@ -418,7 +434,7 @@ impl Lines {
     }
     fn formula(&mut self, raw: &str) {
         self.flush();
-        let bounds = self.cfg.bounds(2);
+        let bounds = self.graphic_bounds();
         let rendered = math::unicode(raw, Some(bounds.cols));
         let source = math::body(raw);
         if self.cfg.images
@@ -426,13 +442,22 @@ impl Lines {
                 || source.matches("frac").count() + source.matches("\\sqrt").count() > 1)
             && let Some(pic) = bounds.formula(source)
         {
-            self.graphic(pic, 2, clean(raw));
+            self.graphic(pic, clean(raw));
             return;
         }
         let old = self.style.attrs;
         self.style.attrs |= CYAN;
-        for line in clean(rendered.as_deref().unwrap_or(raw)).lines() {
-            self.text("  ");
+        let rendered = rendered.as_deref().map(clean);
+        // Shift all rows together so fractions, matrices and limits keep
+        // the alignment established by the Unicode renderer.
+        let indent = rendered
+            .as_deref()
+            .and_then(|text| text.lines().map(UnicodeWidthStr::width).max())
+            .and_then(|cols| self.centered_indent(cols))
+            .unwrap_or_else(|| 2.min(self.width().saturating_sub(1)));
+        let text = rendered.unwrap_or_else(|| clean(raw));
+        for line in text.lines() {
+            self.current.indent = indent;
             self.text(line);
             self.newline();
         }
@@ -474,18 +499,9 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                 let label = format!("![{alt}]({src})");
                 if cfg.images
                     && let Some(pic) = picture::local(&s.base, &src)
-                        // Reserve a cell at the left for the cursor, matching
-                        // the column reserved at the terminal's right edge.
-                        .and_then(|img| cfg.bounds(lines.current.margin.width + 1).fit(img, false))
+                        .and_then(|img| lines.graphic_bounds().fit(img, false))
                 {
-                    // Leave piped output unpadded. In a terminal the final
-                    // column is reserved, so round an odd gap to the right.
-                    let indent = if cfg.width == Config::UNBOUNDED_WIDTH {
-                        0
-                    } else {
-                        (lines.width() - pic.cols).div_ceil(2)
-                    };
-                    lines.graphic(pic, indent, label);
+                    lines.graphic(pic, label);
                 } else {
                     let first = lines.rows.len();
                     let kind = if cfg.images {
@@ -735,7 +751,7 @@ pub fn print(s: &Session, cfg: Config) -> io::Result<()> {
             if let Some(g) = row.graphic {
                 buffer.push_str(row.margin.text());
                 if g.offset == 0 {
-                    buffer.push_str(&" ".repeat(g.indent));
+                    buffer.push_str(&" ".repeat(row.indent));
                     g.image.transmit(&mut buffer, None);
                 }
             } else {

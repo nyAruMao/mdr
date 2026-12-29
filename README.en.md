@@ -126,7 +126,7 @@ Stdin, redirected output, and `--plain` produce a continuous printout. Use `--no
 
 ## Terminal math and images
 
-Use `$x_i^2$` or `\(x_i^2\)` inline and `$$…$$` or `\[…\]` for display math.
+Use `$x_i^2$` or `\(x_i^2\)` inline and `$$…$$` or `\[…\]` for display math. The terminal centers each rendered display formula in the reading area. All rows of a Unicode formula move together, and selections omit the centering padding.
 
 $$
 \sum_{k=1}^{n} k = \frac{n(n+1)}{2}

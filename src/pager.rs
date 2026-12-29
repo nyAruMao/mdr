@@ -1268,19 +1268,52 @@ mod tests {
         }
     }
     #[test]
-    fn formula_graphic_keeps_tex() {
-        let raw = r"$$\sqrt[3]{x}$$";
-        let s = reader(raw);
-        let mut p = Pager::new(
-            &s,
-            Config {
-                images: true,
-                ..CFG
-            },
-        );
-        assert!(p.row(p.cursor).graphic.is_some());
-        keys(&mut p, "V");
-        assert_eq!(s.read(None, false).unwrap()["text"], raw);
+    fn centered_formula_graphics_keep_tex_and_leave_the_cursor_outside() {
+        for raw in [r"$$\sqrt[3]{x}$$", r"\[\frac{1}{1+\frac{1}{x}}\]"] {
+            let s = reader(raw);
+            for width in [17, 49, 50, 100] {
+                let mut p = Pager::new(
+                    &s,
+                    Config {
+                        width,
+                        images: true,
+                        ..CFG
+                    },
+                );
+                let rows = p.rows(0);
+                let left = rows[0].inset();
+                let cols = rows[0].graphic.as_ref().unwrap().image.cols;
+                assert!(left > 0 && left + cols <= width);
+                assert!(left.abs_diff(width + 1 - left - cols) <= 1);
+                for row in rows {
+                    assert_eq!(row.inset(), left);
+                    assert_eq!(row.cursor_col(0), 0);
+                }
+                keys(&mut p, "VG");
+                assert_eq!(s.read(None, false).unwrap()["text"], raw);
+            }
+        }
+    }
+    #[test]
+    fn unicode_formula_is_centered_as_one_grid_without_selecting_padding() {
+        let s = reader(r"$$x = \frac{1}{x+1}$$");
+        let mut p = Pager::new(&s, CFG);
+        let left = (CFG.width + 1 - 7) / 2;
+        let expected = ["     1", "x = ───", "    x+1"];
+        let rows = p.rows(0);
+        assert_eq!(rows.len(), expected.len());
+        for (row, text) in rows.iter().zip(expected) {
+            let mut output = String::new();
+            row.draw(&mut output, false, None);
+            assert_eq!(output, format!("{}{text}", " ".repeat(left)));
+            assert_eq!(row.cursor_col(0), left);
+        }
+        keys(&mut p, "VG");
+        assert_eq!(s.read(None, false).unwrap()["text"], expected.join("\n"));
+        key(&mut p, Key::Esc);
+        mouse(&mut p, Mouse::Down(Left), left as u16 + 4, 2);
+        mouse(&mut p, Mouse::Up(Left), left as u16 + 6, 2);
+        assert_eq!(s.read(None, false).unwrap()["text"], "x+1");
     }
     #[test]
     fn empty() {

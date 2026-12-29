@@ -55,6 +55,12 @@ fn inline() {
     assert_eq!(plain(r"$\frac{a+b}{2}$"), "(a+b)/(2)\n");
 }
 #[test]
+fn piped_display_math_has_no_centering_padding() {
+    assert_eq!(plain(r"$$x^2$$"), "  x²\n");
+    let image = run(r"$$\sqrt[3]{x}$$", &["--images", "kitty"]);
+    assert!(image.starts_with("\x1b_Ga=T,f=100,t=d,c="));
+}
+#[test]
 fn malformed() {
     for t in [
         r"$\unknown{x_i}$",
