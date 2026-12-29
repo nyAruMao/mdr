@@ -2,7 +2,7 @@
 
 [mdr](../README.en.md) · [简体中文](rendering.md)
 
-Open [demo.md](../demo.md) with `mdr demo.md` or `mdr demo.md --html` to compare the two views. Both work offline and display raw HTML as text.
+Open [demo.md](../demo.md) with `mdr demo.md` or `mdr demo.md --html` to compare the two views. Both views display raw HTML as text.
 
 ## Math
 
@@ -24,7 +24,7 @@ Complex display math can use transparent PNGs rendered by latex-rust with STIX T
 
 ### Browser math
 
-mdr uses math-core to generate native MathML. The browser loads the bundled STIX Two Math font locally when it first lays out a formula, so delimiters stretch to fit matrices and piecewise functions. Wide formulas scroll horizontally within the page. Math works with `--images off` and requires no TeX Live or internet connection.
+math-core converts formulas to MathML. The browser uses the bundled STIX Two Math font to stretch delimiters around matrices and piecewise functions. Wide formulas scroll horizontally. The browser still renders MathML with `--images off`.
 
 ## Images
 
@@ -49,7 +49,7 @@ The first visible Mermaid block loads the [bundled renderer](../src/web/vendor/R
 
 ## Code blocks
 
-Label a fence with `rust`, `python`, `sh` or another supported language for offline highlighting with syntect in both readers. Unlabelled or unknown languages, blocks over 64 KiB and lines over 2048 bytes use a single text color for the whole block. The terminal wraps long lines and shows the language at the top right when space permits. The browser scrolls long lines within the block. Selections omit the gutter and language label. Selecting a whole code block preserves source tabs.
+Label a code fence with `rust`, `python`, `sh` or another supported language. Both views use syntect to highlight the code. Unlabelled or unknown languages, blocks over 64 KiB and lines over 2048 bytes use a single text color for the whole block. The terminal wraps long lines and shows the language at the top right when space permits. The browser scrolls long lines within the block. Selections omit the gutter and language label. Selecting a whole code block preserves source tabs.
 
 ## Tables
 

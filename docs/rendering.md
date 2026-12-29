@@ -2,7 +2,7 @@
 
 [mdr](../README.md) · [English](rendering.en.md)
 
-用 `mdr demo.md` 和 `mdr demo.md --html` 打开[示例文档](../demo.md)，可以对照两种视图的排版效果。两版都可离线使用，原文中的 HTML 以文字显示。
+用 `mdr demo.md` 和 `mdr demo.md --html` 打开[示例文档](../demo.md)，可以对照两种视图的排版效果。两种视图都将原文中的 HTML 显示为文字。
 
 ## 数学公式
 
@@ -28,13 +28,13 @@ k=1       2
 
 用 `mdr --selection` 读取整个例子会得到 `e^{iπ}`，单独选中上标会得到 `iπ`。加上 `--context` 可以读取包含原始 TeX 的 Markdown 块。
 
-启用 Kitty 图形后，分段函数、带次数的根式、嵌套分式等复杂独立公式可以显示为透明 PNG。终端由 latex-rust 用内嵌的 STIX Two Math 字体栅格化。图形引擎和 math-core 支持的语法略有不同。遇到不支持的语法、中文字体限制或空间不足时回退到字符排版或源码。`--images off` 同时关闭终端图形公式。无需 TeX Live、Node.js 或在线服务。
+启用 Kitty 图形后，分段函数、带次数的根式、嵌套分式等复杂独立公式可以显示为透明 PNG。latex-rust 使用内嵌的 STIX Two Math 字体绘制公式。图形引擎和 math-core 支持的语法略有不同。遇到不支持的语法、中文字体限制或空间不足时回退到字符排版或源码。`--images off` 让终端用字符排版公式。
 
 为避免小字号下的笔画相碰，终端图形公式固定用 10 pt 排版，按终端行高调整输出分辨率。在 `cases` 的单元格里，外层 `\frac` 按 `\dfrac` 显示，需要紧凑排版可显式使用 `\tfrac`。这些调整保留原始 TeX，选区读取和网页排版不变。
 
 ### 浏览器公式
 
-math-core 将公式转为原生 MathML。浏览器首次排版公式时从本机加载内嵌的 STIX Two Math 字体，让括号随矩阵或分段函数的高度伸缩。过宽的公式可以单独横向滚动。`--images off` 不影响数学排版，无需 TeX Live 或在线资源。
+math-core 将公式转为 MathML。浏览器使用内嵌的 STIX Two Math 字体，括号随矩阵或分段函数的高度伸缩。宽公式可横向滚动。启用 `--images off` 时，浏览器仍使用 MathML 排版公式。
 
 ## 图片
 
@@ -50,7 +50,7 @@ math-core 将公式转为原生 MathML。浏览器首次排版公式时从本机
 
 ## Mermaid 图表
 
-HTML 版会将标为 `mermaid` 的代码块显示为静态 SVG。第一张图进入视口时，浏览器才从本机加载[内嵌的 Mermaid 13.0.0](../src/web/vendor/README.md)。后续图表共用同一个 Web Worker，无需联网、安装 Node.js 或浏览器插件。
+HTML 版会将标为 `mermaid` 的代码块显示为静态 SVG。第一张图进入视口时，浏览器加载[内嵌的 Mermaid 13.0.0](../src/web/vendor/README.md)。所有图表共用一个 Web Worker。
 
 ```mermaid
 flowchart LR
@@ -61,7 +61,7 @@ flowchart LR
 
 ## 代码块
 
-在围栏后标注 `rust`、`python`、`sh` 等语言，两版都能用内置的 syntect 离线高亮。未标注、语言未知、超过 64 KiB 或单行超过 2048 字节的代码块保留底色和边线，按单色显示。终端自动折行，首行空间足够时在右上角显示语言。网页长行可在代码块内横向滚动。语言标签和边线不进入选区，整块选择保留原始制表符。
+在围栏后标注 `rust`、`python`、`sh` 等语言，两种视图都会使用 syntect 高亮代码。未标注、语言未知、超过 64 KiB 或单行超过 2048 字节的代码块保留底色和边线，按单色显示。终端自动折行，首行空间足够时在右上角显示语言。网页长行可在代码块内横向滚动。语言标签和边线不进入选区，整块选择保留原始制表符。
 
 ## 表格
 

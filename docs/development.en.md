@@ -4,13 +4,13 @@
 
 ## Run from source
 
-Use Rust 1.99 or later and Cargo on Unix. Run all commands from the repository root. This command opens the demo without installing mdr.
+Use Rust 1.99 or later and Cargo on Unix. Run this command from the repository root to open the demo.
 
 ```sh
 cargo run --release --locked -- demo.md
 ```
 
-The executable embeds the browser assets and math font. You can copy `target/release/mdr` to another machine on the same platform. Keep local images alongside their documents. Reading requires no Python, Node.js or TeX Live.
+The executable embeds the browser assets and math font. You can copy `target/release/mdr` to another machine on the same platform. Keep local images alongside their documents.
 
 ## Build and test
 

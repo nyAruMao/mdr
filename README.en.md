@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-Read Markdown offline in a terminal or browser. Switch views and pick up where you left off. Copy selected text or read it from another terminal with `mdr --selection`.
+Read Markdown in a terminal or browser. Switch views and pick up where you left off. Copy selected text or read it from another terminal with `mdr --selection`.
 
 ## Install
 

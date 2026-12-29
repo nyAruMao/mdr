@@ -4,13 +4,13 @@
 
 ## 从源码运行
 
-需要 Unix、Rust 1.99+ 和 Cargo。以下命令均在仓库根目录运行。可直接试读，无需安装。
+需要 Unix、Rust 1.99+ 和 Cargo。在仓库根目录运行以下命令打开示例文档。
 
 ```sh
 cargo run --release --locked -- demo.md
 ```
 
-网页资源和数学字体已内嵌在可执行文件中。可将 `target/release/mdr` 复制到同平台的其他机器，文档引用的本地图片需随文档一起移动。阅读时无需 Python、Node.js 或 TeX Live。
+网页资源和数学字体已内嵌在可执行文件中。可将 `target/release/mdr` 复制到同平台的其他机器，文档引用的本地图片需随文档一起移动。
 
 ## 编译与检查
 
