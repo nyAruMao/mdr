@@ -1,4 +1,5 @@
 """Exercise the installed terminal protocol through a real PTY, with stdlib only."""
+from base64 import b64decode
 from contextlib import contextmanager
 import fcntl
 import json
@@ -157,6 +158,42 @@ def check_math_text(temp):
         assert b"\033]66;" not in frame.first and b"\033[6n" not in frame.first
 
 
+def check_yank(temp):
+    path = Path(temp) / "copy.md"
+
+    def yank(frame, keys, expected):
+        out = frame(keys + b"y")
+        writes = re.findall(rb"\x1b]52;c;([A-Za-z0-9+/=]*)\x1b\\", out)
+        assert len(writes) == 1, out[-350:]
+        actual = b64decode(writes[0], validate=True).decode()
+        assert actual == expected, (actual, expected)
+        assert query("--selection") is None
+
+    raw = r"前$\mathcal X$后 $e^{i\pi} + 1 = 0$"
+    path.write_text(raw)
+    with reader(path, "--images", "off", report_column=5) as frame:
+        assert b"\033]52;" not in frame.first + frame(b"y")
+        frame(b"V")
+        live = query("--selection")
+        assert live["text"] == "前𝒳后 e^{iπ} + 1 = 0"
+        yank(frame, b"", raw)
+        assert query("--selection", live["selection_id"]) is None
+        yank(frame, b"lv", r"$\mathcal X$")
+        yank(frame, mouse(0, 10, 1) + mouse(32, 9, 1) + mouse(0, 9, 1, True), "iπ")
+        yank(frame, b"0v$", raw)
+    path.write_text(f"![波形图]({ROOT / 'waves.png'})\n\n" + r"$$\sqrt[3]{x}$$")
+    for mode in ("kitty", "off"):
+        with reader(path, "--images", mode) as frame:
+            yank(frame, b"v", "波形图")
+            if mode == "kitty":
+                yank(frame, b"Gv", r"$$\sqrt[3]{x}$$")
+            yank(frame, b"ggVG", "波形图\n\n" + r"$$\sqrt[3]{x}$$")
+    path.write_text("![](private-path.jpg)")
+    with reader(path) as frame:
+        assert b"\033]52;" not in frame(b"Vy")
+        assert query("--selection")["text"] == "![](private-path.jpg)"
+
+
 def check(temp):
     path = Path(temp) / "mouse.md"
     path.write_text("你👩‍💻好 hello\n\n[链接](#end)\n\n" +
@@ -274,5 +311,6 @@ if __name__ == "__main__":
         check_image_scroll(temp)
         check_formula_center(temp)
         check_math_text(temp)
+        check_yank(temp)
         check(temp)
     print("Terminal mouse, selection, graphics and restore checks passed.")

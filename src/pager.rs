@@ -9,6 +9,7 @@ use crate::{
     session::{Session, Span},
     web,
 };
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use crossterm::{
     event::{self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind as Mouse},
     terminal,
@@ -207,6 +208,42 @@ impl Pager {
         self.anchor
             .map(|(p, linewise)| Selection::new(p, self.cursor, linewise, self.cfg))
     }
+    fn yank(&mut self, out: &mut impl io::Write) {
+        let Some(range) = self.selection() else {
+            return;
+        };
+        let session = self.s.clone();
+        let doc = &session.doc;
+        let mut edge = |block| {
+            if block >= doc.len() {
+                return String::new();
+            }
+            let rows = self.rows(block);
+            // The pager adds a spacer after every block except the last.
+            let end = rows.len() - usize::from(block + 1 < doc.len());
+            range.copy_edge(doc, block, &rows[..end])
+        };
+        let mut text = edge(range.a.block);
+        if range.a.block < range.b.block {
+            doc.append_clipboard_blocks(range.a.block + 1..range.b.block, &mut text);
+            crate::document::append_block(&mut text, &edge(range.b.block));
+        }
+        if text.is_empty() {
+            self.message = "Nothing to copy".into();
+            return;
+        }
+        // OSC 52 writes to the system clipboard, even over SSH. Never send
+        // an empty payload (clear) or a query (read). The terminal may deny it.
+        let encoded = Base64Display::new(text.as_bytes(), &STANDARD);
+        if let Err(e) = write!(out, "\x1b]52;c;{encoded}\x1b\\").and_then(|()| out.flush()) {
+            self.message = format!("Copy failed: {e}");
+            return;
+        }
+        self.anchor = None;
+        self.cursor = range.a;
+        self.goal = range.a.col;
+        self.message = "Yanked via OSC 52".into();
+    }
     fn sync(&mut self) -> String {
         if self.toc.is_some() {
             return self.s.sid.clone();
@@ -398,6 +435,7 @@ impl Pager {
             Tab | CycleLink | Enter if self.anchor.is_none() => self.link(action != Enter),
             Back if self.anchor.is_none() => self.travel(false),
             Cancel => self.anchor = None,
+            Yank => self.yank(&mut io::stdout().lock()),
             Select { linewise } => {
                 self.anchor = match self.anchor {
                     Some((_, old)) if old == linewise => None,
@@ -649,7 +687,11 @@ impl Pager {
             Some((_, true)) => "V LINE",
             Some(_) => "v VISUAL",
         };
-        let info = if self.message.is_empty() {
+        let info = if !self.message.is_empty() {
+            self.message.clone()
+        } else if self.anchor.is_some() {
+            "y copy  o swap  Esc cancel".into()
+        } else {
             let name = self
                 .s
                 .path
@@ -662,8 +704,6 @@ impl Pager {
                 self.s.doc.len(),
                 name
             )
-        } else {
-            self.message.clone()
         };
         let status = if let Some(n) = self.toc {
             format!(
@@ -803,6 +843,18 @@ mod tests {
         for c in sequence.chars() {
             key(p, Key::Char(c))
         }
+    }
+    fn yank(p: &mut Pager) -> String {
+        use base64::Engine;
+        let mut bytes = Vec::new();
+        p.yank(&mut bytes);
+        let data = bytes
+            .strip_prefix(b"\x1b]52;c;")
+            .unwrap()
+            .strip_suffix(b"\x1b\\")
+            .unwrap();
+        assert!(p.anchor.is_none());
+        String::from_utf8(STANDARD.decode(data).unwrap()).unwrap()
     }
     fn mouse(p: &mut Pager, kind: Mouse, x: u16, y: u16) {
         p.mouse(MouseEvent {
@@ -1333,7 +1385,79 @@ mod tests {
                 "width={width}"
             );
             assert_eq!(item["markdown"], raw);
+            assert_eq!(yank(&mut p), raw, "width={width}");
         }
+    }
+
+    #[test]
+    fn yank_tracks_each_formula_even_when_adjacent_or_wrapped() {
+        let raw = r"**甲**\(\alpha\)\(\alpha\)$x_i^2$ [乙](https://example.org)";
+        let s = reader(raw);
+        for width in 2..=36 {
+            let mut p = Pager::new(&s, Config { width, ..CFG });
+            keys(&mut p, "VGo");
+            assert_eq!(
+                yank(&mut p),
+                r"甲\(\alpha\)\(\alpha\)$x_i^2$ 乙",
+                "width={width}"
+            );
+        }
+        let mut p = Pager::new(&s, CFG);
+        keys(&mut p, "lv");
+        assert_eq!(yank(&mut p), r"\(\alpha\)");
+        keys(&mut p, "llvl");
+        assert_eq!(yank(&mut p), "xᵢ");
+        keys(&mut p, "vll");
+        assert_eq!(yank(&mut p), "$x_i^2$");
+    }
+
+    #[test]
+    fn yank_uses_display_source_only_when_all_glyphs_are_selected() {
+        let raw = "\\[\n\t\\frac{1}{x+1}\n\\]";
+        let s = reader(raw);
+        let mut p = Pager::new(&s, CFG);
+        keys(&mut p, "$v");
+        assert_eq!(yank(&mut p), "1");
+        keys(&mut p, "vG$");
+        assert_eq!(yank(&mut p), raw);
+        keys(&mut p, "G0v$");
+        assert_eq!(yank(&mut p), "x+1");
+        keys(&mut p, "Vgg");
+        assert_eq!(yank(&mut p), raw);
+    }
+
+    #[test]
+    fn yank_handles_plain_text_tables_and_undecorated_images() {
+        let table = "|图|公式|\n|---|---|\n|![曲线](hidden.png)|$x^2$|";
+        let s = reader(&format!(
+            "头部\n\n![](empty.png)\n\n[![波形](waves.png)](https://example.org)\n\n{table}\n\n~~~\n\t$x^2$\n~~~\n\n结尾"
+        ));
+        let mut p = Pager::new(&s, CFG);
+        keys(&mut p, "lVG");
+        assert_eq!(
+            yank(&mut p),
+            "头部\n\n波形\n\n图\t公式\n曲线\t$x^2$\n\n\t$x^2$\n\n结尾"
+        );
+        let s = reader(table);
+        let mut p = Pager::new(&s, CFG);
+        keys(&mut p, "VG");
+        assert_eq!(yank(&mut p), "图\t公式\n曲线\t$x^2$");
+        keys(&mut p, "G0v");
+        assert_eq!(yank(&mut p), "曲线");
+    }
+
+    #[test]
+    fn no_copy_on_empty_selection_and_failed_writes_preserve_it() {
+        let mut p = Pager::new(&reader("hello"), CFG);
+        let mut data = Vec::new();
+        p.yank(&mut data);
+        assert!(data.is_empty());
+        keys(&mut p, "vll");
+        let selected = p.selection();
+        p.yank(&mut &mut [][..]);
+        assert!(p.message.contains("failed"));
+        assert_eq!(p.selection(), selected);
+        assert_eq!(yank(&mut p), "hel");
     }
 
     #[test]

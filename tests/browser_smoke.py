@@ -266,6 +266,106 @@ def check_inline_math(browser):
         page.close()
 
 
+def check_yank(browser):
+    doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "clipboard.md"
+    tex = r"$e^{i\pi} + 1 = 0$"
+    first = rf"中文 {tex} 和 $\mathcal X$"
+    display = r"\[\frac{a}{b}\]"
+    image = f"![波形图]({ROOT / 'waves.png'})"
+    tail = [f"para-{i}" for i in range(220)]
+    doc.write_text("\n\n".join([first, image, "![](secret.png)", display, *tail]))
+    for mode in ("auto", "off"):
+        with reader(doc, "--images", mode) as (url, sid):
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.set_default_timeout(4000)
+            page.goto(url)
+            page.evaluate("""() => {
+                window.copies = [];
+                navigator.clipboard.writeText = async text => copies.push(text);
+            }""")
+
+            def yank(expected, button=False):
+                n = page.evaluate("copies.length")
+                if button:
+                    page.locator("#copy").click()
+                else:
+                    page.keyboard.press("y")
+                page.wait_for_function("n => copies.length > n", arg=n)
+                assert page.evaluate("copies.at(-1)") == expected
+                page.wait_for_selector("#tools", state="hidden")
+
+            page.keyboard.press("v")
+            page.keyboard.press("l")
+            yank("中文")
+            for key in ("0", "l", "l", "l", "l", "l", "v", "h"):
+                page.keyboard.press(key)
+            yank("iπ")
+            for key in ("g", "g", "j", "j", "j", "v"):
+                page.keyboard.press(key)
+            yank("a")
+            page.keyboard.press("V")
+            yank(display)
+            page.evaluate("""() => {
+                const t = document.querySelector("article p").firstChild;
+                getSelection().setBaseAndExtent(t, 1, t, 3);
+            }""")
+            yank("文 ")
+            count = page.evaluate("copies.length")
+            page.locator('[data-alt=""]').evaluate("el => getSelection().selectAllChildren(el.parentNode)")
+            page.keyboard.press("y")
+            page.wait_for_function("document.querySelector('#message').textContent.includes('没有可复制')")
+            assert page.evaluate("copies.length") == count
+            page.keyboard.press("Escape")
+            page.wait_for_selector("#identifier:not(.live)")
+            page.locator("msup > mrow").evaluate("el => getSelection().selectAllChildren(el)")
+            page.wait_for_selector("#identifier.live")
+            assert read_selection(sid)["text"] == tex
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+            page.evaluate("""() => {
+                window.savedWrite = navigator.clipboard.writeText;
+                navigator.clipboard.writeText = async () => { throw Error("denied"); };
+            }""")
+            page.keyboard.press("y")
+            page.wait_for_function("document.querySelector('#message').textContent.includes('权限')")
+            assert page.locator("#copy").is_visible()
+            page.evaluate("() => { navigator.clipboard.writeText = window.savedWrite }")
+            yank("iπ", button=True)
+            page.locator("article p").first.evaluate("el => getSelection().selectAllChildren(el)")
+            yank(first)
+            page.evaluate("""() => {
+                const p = document.querySelector("article p");
+                getSelection().setBaseAndExtent(p.querySelector("msup > mrow mi").firstChild, 0, p, p.childNodes.length);
+            }""")
+            yank(r"iπ+1=0 和 $\mathcal X$")
+            page.locator("[data-alt]").first.evaluate("el => getSelection().selectAllChildren(el.parentNode)")
+            page.wait_for_selector("#identifier.live")
+            assert read_selection(sid)["text"] == image
+            yank("波形图")
+            page.locator("mfrac mi").first.evaluate("el => getSelection().selectAllChildren(el)")
+            yank("a")
+            for key in ("g", "g", "V", "G"):
+                page.keyboard.press(key)
+            yank("\n\n".join([first, "波形图", display, *tail]))
+            assert page.locator(".block").count() <= 192
+            count = page.evaluate("copies.length")
+            page.evaluate("""() => {
+                const original = window.fetch;
+                window.fetch = async (path, ...args) => {
+                    const response = await original(path, ...args);
+                    if (path.startsWith("copy/")) await new Promise(r => window.resumeCopy = r);
+                    return response;
+                };
+            }""")
+            for key in ("V", "y"):
+                page.keyboard.press(key)
+            page.wait_for_function("() => !!window.resumeCopy")
+            page.keyboard.press("Escape")
+            page.evaluate("window.resumeCopy()")
+            page.wait_for_timeout(100)
+            assert page.evaluate("copies.length") == count
+            page.close()
+
+
 def check_radicals(browser):
     doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "roots.md"
     sample = r"$y=\sqrt{x}$ 和 $\sqrt[3]{\sqrt[12]{1+x}}$"
@@ -330,6 +430,7 @@ def check():
         check_outline(browser)
         check_punctuation(browser)
         check_inline_math(browser)
+        check_yank(browser)
         check_radicals(browser)
         check_reader(browser)
         browser.close()

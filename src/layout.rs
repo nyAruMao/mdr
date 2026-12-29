@@ -1,4 +1,5 @@
 //! Block-local terminal layout. Positions use display cells, never UTF-8 offsets.
+mod clipboard;
 mod panel;
 mod table;
 
@@ -9,6 +10,7 @@ use crate::{
     picture::{self, Bounds, Picture},
     session::Session,
 };
+use clipboard::Literal;
 use pulldown_cmark::{Event, Tag, TagEnd};
 use std::{
     fmt::Write,
@@ -76,6 +78,8 @@ const DECORATION: u16 = 512;
 struct Style {
     attrs: u16,
     math: math::Format,
+    // Keep one identity across the styles, rows and wraps of a formula.
+    object: Option<Literal>,
     tone: crate::code::Tone,
     link: Option<Arc<str>>,
 }
@@ -117,7 +121,7 @@ pub struct Row {
     margin: Margin,
     // Visual padding for the whole display block, never selected as text.
     indent: usize,
-    literal: Option<Arc<str>>,
+    literal: Option<Literal>,
     pub width: usize,
     pub soft: bool,
     wrap_spaces: usize,
@@ -429,10 +433,9 @@ impl Lines {
         (self.cfg.width != Config::UNBOUNDED_WIDTH)
             .then(|| self.width().saturating_sub(cols).div_ceil(2))
     }
-    fn graphic(&mut self, image: Arc<Picture>, label: String) {
+    fn graphic(&mut self, image: Arc<Picture>, label: Literal) {
         self.flush();
         let indent = self.centered_indent(image.cols).unwrap_or(0);
-        let label: Arc<str> = label.into();
         for offset in 0..image.rows {
             self.current.indent = indent;
             self.current.literal = Some(label.clone());
@@ -452,17 +455,20 @@ impl Lines {
         self.style.math = math::Format::Normal;
     }
     fn inline_formula(&mut self, raw: &str) {
-        let Some(formula) = math::unicode(raw, None, self.cfg.text_sizing) else {
-            return self.text(&clean(raw));
-        };
-        let width = formula.width();
-        if width <= self.width() && self.current.width + width > self.width() {
-            self.newline();
-            self.current.soft = true;
+        self.style.object = Some(Literal::formula(raw));
+        if let Some(formula) = math::unicode(raw, None, self.cfg.text_sizing) {
+            let width = formula.width();
+            if width <= self.width() && self.current.width + width > self.width() {
+                self.newline();
+                self.current.soft = true;
+            }
+            for line in &formula.rows {
+                self.math_line(line);
+            }
+        } else {
+            self.text(&clean(raw));
         }
-        for line in &formula.rows {
-            self.math_line(line);
-        }
+        self.style.object = None;
     }
     fn formula(&mut self, raw: &str) {
         self.flush();
@@ -472,11 +478,12 @@ impl Lines {
             && rendered.as_ref().is_none_or(|f| f.prefer_graphic)
             && let Some(pic) = bounds.formula(math::body(raw))
         {
-            self.graphic(pic, clean(raw));
+            self.graphic(pic, Literal::formula(raw));
             return;
         }
         let old = self.style.attrs;
         self.style.attrs |= CYAN;
+        self.style.object = Some(Literal::formula(raw));
         // Shift the whole formula together so fractions, matrices and
         // limits keep their internal alignment.
         let indent = rendered
@@ -496,6 +503,7 @@ impl Lines {
                 self.newline();
             }
         }
+        self.style.object = None;
         self.style.attrs = old;
     }
 }
@@ -526,17 +534,19 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
             Event::Start(Tag::Image { dest_url, .. }) => {
                 let alt = clean(&alt_text(&mut events));
                 let src = clean(&dest_url);
+                let literal = Literal::image(&alt, &src);
                 if in_cell {
-                    lines.text(&format!("![{alt}]({src})"));
+                    lines.style.object = Some(literal.clone());
+                    lines.text(literal.raw());
+                    lines.style.object = None;
                     continue;
                 }
                 lines.flush();
-                let label = format!("![{alt}]({src})");
                 if cfg.images
                     && let Some(pic) = picture::local(&s.base, &src)
                         .and_then(|img| lines.graphic_bounds().fit(img, false))
                 {
-                    lines.graphic(pic, label);
+                    lines.graphic(pic, literal);
                 } else {
                     let first = lines.rows.len();
                     let kind = if cfg.images {
@@ -549,7 +559,6 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                         if alt.is_empty() { &src } else { &alt }
                     ));
                     lines.flush();
-                    let literal: Arc<str> = label.into();
                     for row in &mut lines.rows[first..] {
                         row.literal = Some(literal.clone());
                     }
@@ -715,6 +724,25 @@ impl Selection {
         };
         Some((start, stop))
     }
+    fn row_prefix(&self, text: &mut String, block: usize, rows: &[Row], row: usize) {
+        let line = &rows[row];
+        if !text.is_empty() {
+            if line.soft && row > 0 {
+                text.extend(std::iter::repeat_n(' ', rows[row - 1].wrap_spaces));
+            } else {
+                text.push('\n');
+            }
+        }
+        let first = (block, row) == (self.a.block, self.a.row);
+        if !line.soft && (self.linewise || !first) && line.margin.width > 0 {
+            let prefix = line.margin.text().replace("│ ", "");
+            text.push_str(if text.is_empty() {
+                prefix.trim_start()
+            } else {
+                &prefix
+            });
+        }
+    }
     pub fn extract(&self, s: &Session) -> Option<(String, usize, usize)> {
         let mut parts = vec![];
         let mut first = None;
@@ -761,33 +789,16 @@ impl Selection {
                 if let Some(literal) = &line.literal
                     && row > 0
                     && p != self.a.line()
-                    && rows[row - 1]
-                        .literal
-                        .as_ref()
-                        .is_some_and(|previous| Arc::ptr_eq(previous, literal))
+                    && rows[row - 1].literal.as_ref() == Some(literal)
                 {
                     continue;
                 }
                 if !line.soft || row > 0 && rows[row - 1].wrap_spaces > 0 {
                     script.switch(&mut text, math::Format::Normal);
                 }
-                if !text.is_empty() {
-                    if line.soft && row > 0 {
-                        text.extend(std::iter::repeat_n(' ', rows[row - 1].wrap_spaces));
-                    } else {
-                        text.push('\n');
-                    }
-                }
-                if !line.soft && (self.linewise || p != self.a.line()) && line.margin.width > 0 {
-                    let prefix = line.margin.text().replace("│ ", "");
-                    text.push_str(if text.is_empty() {
-                        prefix.trim_start()
-                    } else {
-                        &prefix
-                    });
-                }
+                self.row_prefix(&mut text, i, &rows, row);
                 if let Some(literal) = &line.literal {
-                    text.push_str(literal)
+                    text.push_str(&clean(literal.raw()))
                 } else {
                     for (n, c, style) in line.content_cells() {
                         if (lo..=hi).contains(&n) {

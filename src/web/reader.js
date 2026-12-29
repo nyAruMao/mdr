@@ -462,15 +462,27 @@ function moved(point, direction, unit) {
   return selection.getRangeAt(0).cloneRange();
 }
 
+const literalAt = node => (node.nodeType === 1 ? node : node.parentElement)?.closest("[data-literal]");
+const visibleMath = text => text.replace(/[\u2061-\u2064\ufe00\ufe01]/g, "");
+
 // DOM carets can sit *after* the last character. A visual cursor needs a
 // character to include, not the invisible gap between two Markdown blocks.
 function characterPoint(point, forward = false) {
-  const after = moved(point, "forward", "character");
   const block = blockOf(point.startContainer);
-  const probe = point.cloneRange();
-  probe.setEnd(after.startContainer, after.startOffset);
-  if (!probe.collapsed && blockOf(after.startContainer) === block && probe.toString() !== "\n") {
-    return point;
+  let after, probe;
+  for (;;) {
+    after = moved(point, "forward", "character");
+    probe = point.cloneRange();
+    probe.setEnd(after.startContainer, after.startOffset);
+    if (probe.collapsed || blockOf(after.startContainer) !== block || probe.toString() === "\n") break;
+    // Chromium inserts a zero-text caret stop at each MathML boundary.
+    // Skip it in either direction so a single l extends the visible range.
+    if (visibleMath(probe.toString()) ||
+        ![point, after].some(p => literalAt(p.startContainer)?.matches(".formula"))) return point;
+    const next = forward ? after : moved(point, "backward", "character");
+    if (blockOf(next.startContainer) !== block ||
+        next.compareBoundaryPoints(Range.START_TO_START, point) !== (forward ? 1 : -1)) break;
+    point = next;
   }
   if (forward && !probe.collapsed) {
     // Skip separator-only blocks without walking all their whitespace.
@@ -524,7 +536,7 @@ function visual(key) {
     anchor = current;
   } else {
     head = caret && blockOf(caret.startContainer) === blocks[current] ? caret : startOf(blocks[current]);
-    if (!blocks[current].textContent.trim() || blocks[current].querySelector(".math-block, .diagram img:not([hidden])")) {
+    if (!blocks[current].textContent.trim() || blocks[current].querySelector(".diagram img:not([hidden])")) {
       mode = "V";
       anchor = current;
     } else {
@@ -535,12 +547,10 @@ function visual(key) {
   paint();
 }
 
-// Expand endpoints inside typeset math and replace rendered objects with
-// their original literals. innerText retains paragraphs and table boundaries.
+// The live API expands endpoints inside typeset math to the original TeX.
 function selectedRange() {
   const range = selection.getRangeAt(0).cloneRange();
-  const literal = node => (node.nodeType === 1 ? node : node.parentElement)?.closest("[data-literal]");
-  const start = literal(range.startContainer), end = literal(range.endContainer);
+  const start = literalAt(range.startContainer), end = literalAt(range.endContainer);
   if (start) range.setStartBefore(start);
   if (end) range.setEndAfter(end);
   const first = blockOf(range.startContainer) ?? range.startContainer.children?.[range.startOffset];
@@ -569,7 +579,29 @@ function selectedRange() {
   return data.text ? data : null;
 }
 
-function extractText(range) {
+// Only the two endpoints can cut through a formula. Save the selected
+// MathML text before including the wrappers in the cloned fragment.
+function clipboardText() {
+  const range = selection.getRangeAt(0).cloneRange();
+  const start = literalAt(range.startContainer), end = literalAt(range.endContainer);
+  // Avoid innerText trimming the spaces at the ends of a plain-text slice.
+  if (!start && range.startContainer === range.endContainer &&
+      range.startContainer.nodeType === Node.TEXT_NODE) return range.toString();
+  function partial(el) {
+    if (!el?.matches(".formula")) return;
+    const part = range.cloneRange();
+    if (el !== start) part.setStartBefore(el);
+    if (el !== end) part.setEndAfter(el);
+    const text = visibleMath(part.toString());
+    if (text !== visibleMath(el.textContent)) return text;
+  }
+  const edges = {first: partial(start), last: partial(end)};
+  if (start) range.setStartBefore(start);
+  if (end) range.setEndAfter(end);
+  return extractText(range, edges);
+}
+
+function extractText(range, clipboard) {
   const copy = document.createElement("div");
   copy.className = "extract";
   if (range.startContainer.parentElement?.closest("pre")?.contains(range.endContainer)) {
@@ -579,10 +611,14 @@ function extractText(range) {
   // A diagram and its source share a block. Ignore the hidden representation
   // before replacing image literals with visible text.
   copy.querySelectorAll("[hidden]").forEach(el => el.remove());
-  copy.querySelectorAll("[data-literal]").forEach(el => {
+  const objects = copy.querySelectorAll("[data-literal]");
+  objects.forEach((el, i) => {
     const plain = document.createElement("span");
     plain.dataset.literal = "";
-    plain.textContent = el.dataset.literal;
+    plain.textContent = (i === 0 ? clipboard?.first : null)
+      ?? (i === objects.length - 1 ? clipboard?.last : null)
+      ?? (clipboard ? el.dataset.alt : null)
+      ?? el.dataset.literal;
     el.replaceWith(plain);
   });
   document.body.append(copy);
@@ -669,6 +705,33 @@ identifier.onclick = async () => {
 };
 $("#tools").onmousedown = event => event.preventDefault();
 $("#cancel").onclick = reset;
+$("#copy").onclick = () => yank(generation);
+
+async function yank(epoch) {
+  let writing = false;
+  try {
+    let text;
+    if (mode === "V") {
+      const url = "copy/" + Math.min(anchor, current) + "/" + Math.max(anchor, current);
+      const result = await fetch(url);
+      if (!result.ok) throw Error();
+      text = await result.text();
+    } else if (inReader()) {
+      text = clipboardText();
+    } else {
+      return;
+    }
+    if (epoch !== generation) return;
+    if (!text) return message("选区没有可复制的文字");
+    writing = true;
+    await navigator.clipboard.writeText(text);
+    if (epoch !== generation) return;
+    reset();
+    message("已复制选区");
+  } catch {
+    if (epoch === generation) message(writing ? "无法复制，请检查剪贴板权限" : "无法读取选区");
+  }
+}
 
 // A jump can fetch a missing chunk. Apply subsequent motions to the loaded
 // destination, including rapid ggVG and repeated j at a chunk boundary.
@@ -709,7 +772,7 @@ document.addEventListener("keydown", async event => {
     reset();
     return;
   }
-  if (!["h", "j", "k", "l", "v", "V", "g", "G", "[", "]", "o", "0", "$", "Backspace"].includes(key)) {
+  if (!["h", "j", "k", "l", "v", "V", "y", "g", "G", "[", "]", "o", "0", "$", "Backspace"].includes(key)) {
     if (!event.repeat && key !== "Shift") pendingG = false;
     return;
   }
@@ -730,6 +793,7 @@ async function motion(key, repeat, epoch) {
   if (!mode && ["j", "k", "h", "l", "v", "V", "[", "]", "g", "G"].includes(key)) syncViewport();
   const goStart = key === "g" && pendingG;
   pendingG = key === "g" && !goStart;
+  if (key === "y") return repeat ? undefined : yank(epoch);
   if (!mode && key === "Backspace" && (history.state || location.pathname.includes("/doc/"))) {
     history.back();
     return;

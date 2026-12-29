@@ -53,17 +53,18 @@ fn link(state: &Session, href: &str) -> String {
 fn image(state: &Session, images: bool, src: &str, alt: &str) -> String {
     let literal = esc(&format!("![{alt}]({src})"));
     let label = esc(if alt.is_empty() { src } else { alt });
+    let description = esc(alt);
     if images && let Some(mut img) = picture::local(&state.base, src) {
         if img.width() > 2048 || img.height() > 2048 {
             img = img.thumbnail(2048, 2048)
         }
         if let Some(data) = picture::encode(&img) {
             return format!(
-                "<img data-literal=\"{literal}\" alt=\"{label}\" src=\"data:image/png;base64,{data}\">"
+                "<img data-literal=\"{literal}\" data-alt=\"{description}\" alt=\"{label}\" src=\"data:image/png;base64,{data}\">"
             );
         }
     }
-    format!("<span data-literal=\"{literal}\">[图片 · {label}]</span>")
+    format!("<span data-literal=\"{literal}\" data-alt=\"{description}\">[图片 · {label}]</span>")
 }
 fn formula(tex: &str, block: bool) -> String {
     let kind = if block { "block" } else { "inline" };
@@ -383,6 +384,22 @@ impl Reader {
         }
         if req.method() != &Method::Get {
             return fail(req, 405);
+        }
+        // Blockwise copying can span unmounted chunks. Return text for
+        // this document only, without changing the published selection.
+        if let Some(bounds) = path.strip_prefix("copy/") {
+            let Some((first, last)) = bounds.split_once('/') else {
+                return fail(req, 400);
+            };
+            let (Ok(a), Ok(b)) = (first.parse::<usize>(), last.parse::<usize>()) else {
+                return fail(req, 400);
+            };
+            if a > b || b >= state.doc.len() {
+                return fail(req, 400);
+            }
+            let mut text = String::new();
+            state.doc.append_clipboard_blocks(a..b + 1, &mut text);
+            return reply(req, 200, "text/plain; charset=utf-8", text);
         }
         let (mime, data) = match path {
             path if path.is_empty()

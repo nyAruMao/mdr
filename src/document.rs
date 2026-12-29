@@ -20,6 +20,16 @@ pub struct Index {
     references: HashMap<String, (String, String)>,
 }
 
+// An illustration without alt text contributes no text or blank paragraph.
+pub fn append_block(out: &mut String, part: &str) {
+    if !part.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(part);
+    }
+}
+
 fn slug(title: &str) -> String {
     let mut id = String::new();
     let mut space = false;
@@ -311,6 +321,28 @@ impl Index {
 
     // Formatted text without layout padding. Tables use tab-separated cells.
     pub fn literal(&self, i: usize) -> String {
+        self.block_text(i, true)
+    }
+
+    // Fully selected blocks need no layout, image decoding or rasterization.
+    pub fn clipboard_text(&self, i: usize) -> String {
+        self.block_text(i, false)
+    }
+
+    pub fn append_clipboard_blocks(&self, blocks: Range<usize>, out: &mut String) {
+        for start in blocks.clone().step_by(64) {
+            let end = (start + 64).min(blocks.end);
+            if let Some(prose) = self.prose(start, end) {
+                append_block(out, &prose);
+            } else {
+                for i in start..end {
+                    append_block(out, &self.clipboard_text(i));
+                }
+            }
+        }
+    }
+
+    fn block_text(&self, i: usize, image_links: bool) -> String {
         let mut out = String::new();
         let mut events = self.events(i).into_iter();
         while let Some(e) = events.next() {
@@ -322,7 +354,12 @@ impl Index {
                 | Event::InlineMath(s)
                 | Event::DisplayMath(s) => out.push_str(&s),
                 Event::Start(Tag::Image { dest_url, .. }) => {
-                    write!(out, "![{}]({dest_url})", alt_text(&mut events)).unwrap()
+                    let alt = alt_text(&mut events);
+                    if image_links {
+                        write!(out, "![{alt}]({dest_url})").unwrap()
+                    } else {
+                        out.push_str(&alt);
+                    }
                 }
                 // Tight list items have no paragraph end before a nested block.
                 Event::Start(

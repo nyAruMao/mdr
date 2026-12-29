@@ -28,6 +28,16 @@ Full-screen mode uses SGR mouse reporting. Scroll the wheel to move three lines 
 
 Press `v` to select characters and use `h/j/k/l` or arrow keys to extend the range. Press `V` for lines in the terminal or Markdown blocks in the browser. Use `o` to swap endpoints and Esc to clear the selection. Both views support dragging. Resizing the terminal clears the selection.
 
+### Copy
+
+Press `y` after selecting with the keyboard or mouse to copy and leave visual mode. The browser also has a Copy button in the footer. Use `ggVGy` to copy the document.
+
+- Text omits soft wraps and link indicators. Complete formulas retain the original TeX and delimiters, such as `$e^{i\pi} + 1 = 0$`. Selecting just the exponent copies `iπ`.
+- Selecting any row of a graphical terminal formula copies the entire formula. Illustrations contribute only their alt text. Images without descriptions are skipped. An empty result leaves the clipboard untouched.
+- The terminal writes to the system clipboard via [OSC 52](https://sw.kovidgoyal.net/kitty/clipboard/). Kitty [allows writes by default](https://sw.kovidgoyal.net/kitty/conf/#opt-kitty.clipboard_control). Other terminals or multiplexers may block the request. The status bar can only confirm that the request was sent. The browser needs permission to write to the clipboard.
+
+### Read the live selection
+
 Read the selection from another terminal while the reader is running. Selecting text only updates in-memory state. It doesn't append excerpts or call an AI service.
 
 ```sh
@@ -105,6 +115,7 @@ The terminal caches up to twice the viewport height plus four blocks. The browse
 | --- | --- |
 | `j` / `k`, arrows | Move down or up one row, including within images |
 | `h` / `l` | Move left or right |
+| `v` or `V`, then `y` | Select characters or lines and copy to the system clipboard |
 | `w` / `b` | Next or previous word start |
 | `0` / `$` | Start or end of line |
 | `[` / `]` | Previous or next heading |
