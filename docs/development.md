@@ -12,6 +12,8 @@ cargo run --release --locked -- demo.md
 
 网页资源和数学字体已内嵌在可执行文件中。可将 `target/release/mdr` 复制到同平台的其他机器，文档引用的本地图片需随文档一起移动。
 
+首次构建时，Cargo 会从 GitHub 获取锁定的 [Crossterm 提交](https://github.com/crossterm-rs/crossterm/commit/907ec97e4158a9d85929e33ca41463cba69526d3)。它修复了终端断开后反复读取空输入的问题，也覆盖启动时的光标位置探测。切回 crates.io 版本前请确认包含[上游修复](https://github.com/crossterm-rs/crossterm/pull/1067)，再运行终端测试。
+
 ## 编译与检查
 
 ```sh
@@ -28,6 +30,8 @@ cargo build --release --locked
 python3 tests/terminal_smoke.py
 python3 tests/browser_smoke.py
 ```
+
+终端测试会直接关闭伪终端主端，覆盖有无控制终端、Kitty 探测、输入不完整时的退出信号、进度保存和会话清理。手动做窗口测试时要跟踪阅读器本身的 PID，关闭 Kitty 后确认阅读器也已退出。
 
 ### 在 Kitty 中查看实时选区
 

@@ -7,11 +7,12 @@ use crate::{
     layout::{self, Config, Location, Point, Row, Selection},
     links, progress,
     session::{Session, Span},
+    tty::Screen,
     web,
 };
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use crossterm::{
-    event::{self, Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind as Mouse},
+    event::{Event, KeyEventKind, MouseButton, MouseEvent, MouseEventKind as Mouse},
     terminal,
 };
 use keys::Action;
@@ -41,33 +42,6 @@ pub fn measure(style: bool, images: bool) -> Config {
         images,
         style,
         text_sizing: false,
-    }
-}
-
-pub(crate) struct Screen(bool);
-impl Screen {
-    pub(crate) fn enter(mouse: bool) -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        let screen = Self(mouse);
-        let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?1049h\x1b[?25l")?;
-        if mouse {
-            // Button + drag reporting, SGR coordinates. No idle motion events.
-            out.write_all(b"\x1b[?1002h\x1b[?1006h")?;
-        }
-        out.flush()?;
-        Ok(screen)
-    }
-}
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let mut out = io::stdout().lock();
-        if self.0 {
-            let _ = out.write_all(b"\x1b[?1006l\x1b[?1002l");
-        }
-        let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
-        let _ = out.flush();
-        let _ = terminal::disable_raw_mode();
     }
 }
 
@@ -785,21 +759,29 @@ impl Pager {
         }
     }
 }
-// A terminal that ignores OSC 66 would silently drop the entire exponent.
-// Probe width and scale on the empty alternate screen. From column one
-// each space must advance two cells. Crossterm preserves unrelated keys.
-fn supports_text_sizing() -> io::Result<bool> {
-    io::stdout().write_all(b"\x1b[H\x1b]66;w=2; \x1b\\\x1b]66;s=2; \x1b\\")?;
-    Ok(matches!(crossterm::cursor::position(), Ok((4, 0))))
-}
 
 pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::Result<()> {
-    let mut browser = None;
-    let _screen = Screen::enter(mouse)?;
-    cfg.text_sizing =
-        cfg.style && cfg.width >= 4 && crate::kitty_terminal() && supports_text_sizing()?;
+    let screen = Screen::enter(
+        mouse,
+        cfg.style && cfg.width >= 4 && crate::kitty_terminal(),
+    )?;
+    if STOP.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    cfg.text_sizing = screen.text_sizing;
     let mut pager = Pager::new(s, cfg);
     pager.resume();
+    let result = read_loop(&mut pager, s, &screen, html_images);
+    // A hangup can interrupt a read or a draw between periodic saves.
+    pager.flush_progress();
+    s.update(None, None);
+    pager.clear();
+    result
+}
+
+fn read_loop(pager: &mut Pager, s: &Session, screen: &Screen, html_images: bool) -> io::Result<()> {
+    let cfg = pager.cfg;
+    let mut browser = None;
     pager.draw(false)?;
     while !STOP.load(Ordering::Relaxed) {
         if pager
@@ -810,13 +792,13 @@ pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::
         {
             pager.draw(false)?;
         }
-        if !event::poll(Duration::from_millis(100))? {
+        let Some(event) = screen.poll()? else {
             continue;
-        }
+        };
         let before = (pager.s.number, pager.cursor, pager.top);
         let selecting = pager.anchor.is_some();
         let mut clicked = false;
-        match event::read()? {
+        match event {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 let action = keys::decode(k, &mut pager.pending_g);
                 if action == Action::Browser {
@@ -840,7 +822,7 @@ pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::
                     break;
                 }
             }
-            Event::Mouse(e) if mouse => {
+            Event::Mouse(e) if screen.mouse => {
                 clicked = pager.drag.is_some() && matches!(e.kind, Mouse::Up(MouseButton::Left));
                 pager.mouse(e);
             }
@@ -858,9 +840,6 @@ pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::
         let moved = !selecting && (clicked || before != (pager.s.number, pager.cursor, pager.top));
         pager.draw(moved)?;
     }
-    pager.flush_progress();
-    s.update(None, None);
-    pager.clear();
     Ok(())
 }
 

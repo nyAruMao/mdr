@@ -12,7 +12,9 @@ include = [
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-crossterm = "0.29"
+# 0.29.0 retries EOF forever on terminal hangup, including cursor probes.
+# Return to a registry release once crossterm-rs/crossterm#1067 ships.
+crossterm = { git = "https://github.com/crossterm-rs/crossterm.git", rev = "907ec97e4158a9d85929e33ca41463cba69526d3" }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 tiny_http = "0.12"

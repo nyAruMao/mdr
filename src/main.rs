@@ -8,6 +8,7 @@ mod picture;
 mod preview;
 mod progress;
 mod session;
+mod tty;
 mod web;
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use anyhow::{Context, Result};
@@ -19,6 +20,8 @@ use std::{
     io::{self, IsTerminal, Read, Write},
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
+    thread,
+    time::Duration,
 };
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -84,14 +87,16 @@ fn run() -> Result<()> {
     }
     let path = args.file.unwrap();
     let stdin = path.as_os_str() == "-";
+    let input_tty = io::stdin().is_terminal();
+    let output_tty = io::stdout().is_terminal();
     if args.watch {
         anyhow::ensure!(
-            !stdin && io::stdin().is_terminal() && io::stdout().is_terminal(),
+            !stdin && input_tty && output_tty,
             "--watch requires a file and a terminal"
         );
         if !args.html {
             ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
-            return preview::watch(&path.canonicalize()?, None);
+            return tty::finish(preview::watch(&path.canonicalize()?, None));
         }
     }
     let (path, base, text) = if stdin {
@@ -107,11 +112,10 @@ fn run() -> Result<()> {
             .to_owned();
         (path, base, text)
     };
-    let tty = io::stdout().is_terminal();
     let images = match args.images {
         Images::Off => false,
         Images::Kitty => true,
-        Images::Auto => args.html || tty && kitty_terminal(),
+        Images::Auto => args.html || output_tty && kitty_terminal(),
     };
     let mut state = Session::new(
         Index::build(text, 64),
@@ -119,9 +123,9 @@ fn run() -> Result<()> {
         base,
         if args.html { "html" } else { "terminal" },
     );
-    let mut cfg = pager::measure(tty && !args.no_style, images);
-    if !args.html && (args.plain || stdin || !tty || !io::stdin().is_terminal()) {
-        if !tty {
+    let mut cfg = pager::measure(output_tty && !args.no_style, images);
+    if !args.html && (args.plain || stdin || !output_tty || !input_tty) {
+        if !output_tty {
             cfg.width = layout::Config::UNBOUNDED_WIDTH;
         }
         layout::print(&state, cfg)?;
@@ -133,19 +137,41 @@ fn run() -> Result<()> {
     let state = Arc::new(state);
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     let _socket = session::publish(&state)
-        .map_err(|e| eprintln!("mdr: selection socket unavailable: {e}"))
+        .inspect_err(|e| {
+            let _ = writeln!(io::stderr(), "mdr: selection socket unavailable: {e}");
+        })
         .ok();
-    if args.html {
-        web::serve(state, images, !args.no_open)
-    } else {
-        pager::run(
+    if !args.html {
+        return tty::finish(pager::run(
             &state,
             cfg,
             !args.no_mouse,
             !matches!(args.images, Images::Off),
-        )?;
-        Ok(())
+        ));
     }
+
+    let url = web::start(state.clone(), images)?;
+    if !args.watch {
+        writeln!(io::stdout(), "{url}")?;
+        io::stdout().flush()?;
+    }
+    if !args.no_open
+        && let Err(e) = web::open_browser(&url)
+    {
+        let _ = writeln!(io::stderr(), "mdr: {e}");
+    }
+    if args.watch {
+        return tty::finish(preview::watch(&state.path, Some(&state.sid)));
+    }
+    // A PTY is not necessarily our controlling terminal, so closing the
+    // window need not send SIGHUP. Leave headless and piped services alone.
+    while !STOP.load(Ordering::Relaxed)
+        && (!input_tty || io::stdin().is_terminal())
+        && (!output_tty || io::stdout().is_terminal())
+    {
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 fn main() {
     if let Err(err) = run()
@@ -153,7 +179,7 @@ fn main() {
             .downcast_ref::<io::Error>()
             .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
     {
-        eprintln!("mdr: {err:#}");
+        let _ = writeln!(io::stderr(), "mdr: {err:#}");
         std::process::exit(1)
     }
 }

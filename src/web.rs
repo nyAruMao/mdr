@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
-    io::{Read, Write},
+    io::Read,
     process::{Command, Stdio},
     sync::{Arc, LazyLock, OnceLock, atomic::Ordering},
     thread,
@@ -505,7 +505,9 @@ impl Reader {
     }
 }
 
-fn start(state: Arc<Session>, images: bool) -> Result<(String, impl FnOnce() + Send + 'static)> {
+// The foreground pager, monitor or CLI owns the service lifetime. HTTP
+// workers must not hold the process open on a half-written request.
+pub fn start(state: Arc<Session>, images: bool) -> Result<String> {
     let server = Arc::new(Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?);
     let host = server.server_addr().to_string();
     let prefix = format!("/{}/", session::random(24));
@@ -517,21 +519,22 @@ fn start(state: Arc<Session>, images: bool) -> Result<(String, impl FnOnce() + S
         prefix,
         images,
     });
-    Ok((url, move || {
-        thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    while !STOP.load(Ordering::Relaxed) {
-                        match server.recv_timeout(Duration::from_millis(150)) {
-                            Ok(Some(req)) => reader.handle(req),
-                            Ok(None) => continue,
-                            Err(_) => break,
-                        }
+    for _ in 0..4 {
+        let server = server.clone();
+        let reader = reader.clone();
+        thread::Builder::new()
+            .name("mdr-html".into())
+            .spawn(move || {
+                while !STOP.load(Ordering::Relaxed) {
+                    match server.recv_timeout(Duration::from_millis(150)) {
+                        Ok(Some(req)) => reader.handle(req),
+                        Ok(None) => continue,
+                        Err(_) => break,
                     }
-                });
-            }
-        });
-    }))
+                }
+            })?;
+    }
+    Ok(url)
 }
 
 pub(crate) fn open_browser(url: &str) -> std::io::Result<()> {
@@ -550,17 +553,6 @@ pub(crate) fn open_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn serve(state: Arc<Session>, images: bool, open: bool) -> Result<()> {
-    let (url, run) = start(state, images)?;
-    println!("{url}");
-    std::io::stdout().flush()?;
-    if open && let Err(e) = open_browser(&url) {
-        eprintln!("mdr: {e}");
-    }
-    run();
-    Ok(())
-}
-
 // Keep a single browser session per pager. Share the immutable document
 // snapshot but never let a browser selection overwrite a terminal one.
 pub struct Companion {
@@ -575,9 +567,8 @@ impl Companion {
             "html",
             source.progress.clone(),
         ));
-        let (url, run) = start(state.clone(), images)?;
         let socket = session::publish(&state)?;
-        thread::Builder::new().name("mdr-html".into()).spawn(run)?;
+        let url = start(state, images)?;
         Ok(Self {
             url,
             _socket: socket,

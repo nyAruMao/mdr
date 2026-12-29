@@ -12,6 +12,8 @@ cargo run --release --locked -- demo.md
 
 The executable embeds the browser assets and math font. You can copy `target/release/mdr` to another machine on the same platform. Keep local images alongside their documents.
 
+On the first build Cargo fetches a [pinned Crossterm commit](https://github.com/crossterm-rs/crossterm/commit/907ec97e4158a9d85929e33ca41463cba69526d3) from GitHub. It stops event reads and cursor probes from spinning when the terminal closes. Before returning to a crates.io release, check that it includes the [upstream fix](https://github.com/crossterm-rs/crossterm/pull/1067) and run the terminal tests.
+
 ## Build and test
 
 ```sh
@@ -28,6 +30,8 @@ Set `MDR_BIN` to choose a binary for the optional end-to-end checks. Terminal te
 python3 tests/terminal_smoke.py
 python3 tests/browser_smoke.py
 ```
+
+The terminal tests close the PTY master with and without a controlling terminal. They also cover the Kitty cursor probe, shutdown signals during partial input, progress saving and session cleanup. When testing real windows, track the reader PID and verify that it exits after Kitty closes.
 
 ### Watch selections in Kitty
 

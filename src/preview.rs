@@ -4,17 +4,17 @@ use crate::{
     STOP,
     layout::{clean, truncate},
     session,
+    tty::Screen,
 };
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyModifiers},
+    event::{Event, KeyCode, KeyModifiers},
     terminal,
 };
 use std::{
     io::{self, Write},
     path::Path,
     sync::atomic::Ordering,
-    time::Duration,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -73,7 +73,7 @@ impl Pane {
     }
 }
 pub fn watch(path: &Path, html_sid: Option<&str>) -> Result<()> {
-    let _screen = crate::pager::Screen::enter(false)?;
+    let screen = Screen::enter(false, false)?;
     let mut left = Pane::default();
     let mut right = Pane::default();
     let mut old = (0, 0);
@@ -122,8 +122,7 @@ pub fn watch(path: &Path, html_sid: Option<&str>) -> Result<()> {
             out.flush()?;
             old = size;
         }
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(k) = event::read()?
+        if let Some(Event::Key(k)) = screen.poll()?
             && (k.code == KeyCode::Char('q')
                 || k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
         {

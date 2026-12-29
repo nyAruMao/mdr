@@ -8,6 +8,7 @@ from pathlib import Path
 import pty
 import re
 import select
+import signal
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
@@ -77,6 +78,96 @@ def reader(path, *args, report_column=None, state=None):
         os.close(master)
         os.close(slave)
         isolated.cleanup()
+
+
+def check_shutdown(temp):
+    """A window close can revoke the PTY without ever delivering SIGHUP."""
+    root = Path(temp)
+    doc = root / "shutdown.md"
+    doc.write_text("# Window\n\nsecond\n\nthird")
+    # Never launch a desktop browser from the combined watch/HTML test.
+    for name in ("xdg-open", "open"):
+        opener = root / name
+        opener.write_text("#!/bin/sh\nexit 0\n")
+        opener.chmod(0o700)
+
+    def acquire_terminal():
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    def exercise(*args, controlling=False, probe=False, partial=False, split=False, stop=None):
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 50, 500, 200))
+        writer, stdin = pty.openpty() if split else (master, slave)
+        original = termios.tcgetattr(stdin)
+        env = dict(os.environ, TERM="xterm-kitty" if probe else "xterm-256color",
+                   XDG_STATE_HOME=str(root / "shutdown-state"), PATH=f"{root}:{os.environ['PATH']}")
+        env.pop("KITTY_WINDOW_ID", None)
+        proc = subprocess.Popen([BIN, doc, *args], stdin=stdin, stdout=slave, stderr=slave,
+                                env=env, start_new_session=True,
+                                preexec_fn=acquire_terminal if controlling else None)
+
+        def wait_for(marker):
+            buf = bytearray()
+            deadline = time.monotonic() + 3
+            while marker not in buf:
+                assert proc.poll() is None and time.monotonic() < deadline, (args, buf[-300:])
+                if select.select([master], [], [], 0.05)[0]:
+                    buf.extend(os.read(master, 65536))
+
+        try:
+            if probe:
+                wait_for(b"\033[6n")  # Close before Kitty answers the cursor query.
+            elif "--no-open" in args:
+                wait_for(b"http://127.0.0.1:")
+            elif "--watch" in args:
+                wait_for("实时选区".encode())
+            else:
+                wait_for(b"\033[1;1H\033[?25h")
+                os.write(writer, b"jj")
+                wait_for(b"\033[3;1H\033[?25h")
+            if partial:
+                # A timed event poll may still block inside the parser while
+                # the terminal stays open and the mouse report is incomplete.
+                os.write(writer, b"\033[<0;")
+                time.sleep(0.025)
+            if stop == "q":
+                os.write(writer, b"q")
+            elif stop:
+                proc.send_signal(stop)
+            else:
+                os.close(master)
+                master = None
+            assert proc.wait(timeout=1.5) == 0, (args, controlling, probe, partial, stop)
+            if master is not None or split:
+                assert termios.tcgetattr(stdin) == original
+            assert not list((root / "mdr").glob("*.sock"))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+            if master is not None:
+                os.close(master)
+            os.close(slave)
+            if split:
+                os.close(writer)
+                os.close(stdin)
+
+    for controlling in (False, True):
+        exercise(controlling=controlling)
+        [record] = (root / "shutdown-state/mdr/progress").glob("*.json")
+        assert json.loads(record.read_bytes())["location"]["block"] == 1
+        record.unlink()
+        exercise(controlling=controlling, probe=True)
+        exercise("--watch", controlling=controlling)
+        exercise("--watch", "--html", controlling=controlling)
+        exercise("--html", "--no-open", controlling=controlling)
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        exercise("--no-progress", stop=sig)
+        exercise("--no-progress", partial=True, stop=sig)
+    exercise("--watch", partial=True, stop=signal.SIGTERM)
+    exercise("--no-progress", split=True)
+    exercise(probe=True, stop=signal.SIGTERM)
+    exercise("--watch", "--html", stop="q")
 
 
 def check_progress(temp):
@@ -384,6 +475,7 @@ def check(temp):
 if __name__ == "__main__":
     with TemporaryDirectory() as temp:
         os.environ["XDG_RUNTIME_DIR"] = temp
+        check_shutdown(temp)
         check_progress(temp)
         check_image_scroll(temp)
         check_formula_center(temp)
