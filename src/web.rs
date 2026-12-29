@@ -3,6 +3,7 @@ use crate::{
     STOP,
     code::{self, Tone},
     document::{Index, alt_text},
+    layout::Location,
     links::external,
     math, picture,
     session::{self, Session, Span},
@@ -231,7 +232,16 @@ fn page(state: &Session, images: bool) -> String {
         .replace("{{session}}", &state.sid)
         .replace("{{title}}", &title)
         + &outline
-        + &nav.replace("{{images}}", if images { "on" } else { "off" })
+        + &nav
+            .replace("{{images}}", if images { "on" } else { "off" })
+            .replace(
+                "{{progress}}",
+                if state.progress.is_some() {
+                    "on"
+                } else {
+                    "off"
+                },
+            )
         + &sections
         + tail
 }
@@ -248,6 +258,13 @@ pub struct BrowserRange {
 struct Update {
     sequence: u64,
     selection: Option<BrowserRange>,
+}
+#[derive(Deserialize)]
+struct WebPosition {
+    block: usize,
+    fraction: f64,
+    viewport: f64,
+    updated_us: u64,
 }
 pub fn extract(doc: &Index, r: BrowserRange) -> Option<(String, usize, usize)> {
     let (mut first, mut last) = (r.first, r.last);
@@ -348,25 +365,45 @@ impl Reader {
             (self.state.as_ref(), path)
         };
         if req.method() == &Method::Post {
-            if path != "selection"
+            let progress = state.progress.as_ref().filter(|_| path == "progress");
+            if (progress.is_none() && path != "selection")
                 || header("Origin") != format!("http://{}", self.host)
                 || header("Content-Type").split(';').next() != Some("application/json")
             {
                 return fail(req, 403);
             }
-            const MAX: usize = 4 * 1024 * 1024;
-            if !matches!(req.body_length(), Some(1..=MAX)) {
+            let max = if progress.is_some() {
+                512
+            } else {
+                4 * 1024 * 1024
+            };
+            if !req.body_length().is_some_and(|n| (1..=max).contains(&n)) {
                 return fail(req, 413);
             }
             let mut bytes = Vec::new();
             if req
                 .as_reader()
-                .take(MAX as u64 + 1)
+                .take(max as u64 + 1)
                 .read_to_end(&mut bytes)
                 .is_err()
-                || bytes.len() > MAX
+                || bytes.len() > max
             {
                 return fail(req, 400);
+            }
+            if let Some(store) = progress {
+                let Ok(pos) = serde_json::from_slice::<WebPosition>(&bytes) else {
+                    return fail(req, 400);
+                };
+                let mut location = Location::new(pos.block, pos.fraction);
+                location.viewport = Some(pos.viewport);
+                if pos.block >= state.doc.len() || !location.valid_offsets() || pos.updated_us == 0
+                {
+                    return fail(req, 400);
+                }
+                if store.save(state, location, pos.updated_us).is_err() {
+                    return fail(req, 500);
+                }
+                return reply(req, 200, JSON, "true".into());
             }
             let Ok(data) = serde_json::from_slice::<Update>(&bytes) else {
                 return fail(req, 400);
@@ -402,6 +439,10 @@ impl Reader {
             return reply(req, 200, "text/plain; charset=utf-8", text);
         }
         let (mime, data) = match path {
+            "progress" if state.progress.is_some() => {
+                let pos = state.progress.as_ref().and_then(|store| store.load(state));
+                (JSON, serde_json::to_string(&pos).unwrap())
+            }
             path if path.is_empty()
                 || path
                     .strip_prefix("?block=")
@@ -529,7 +570,11 @@ pub struct Companion {
 
 impl Companion {
     pub fn start(source: &Session, images: bool) -> Result<Self> {
-        let state = Arc::new(Session::view(source.library.clone(), "html"));
+        let state = Arc::new(Session::view(
+            source.library.clone(),
+            "html",
+            source.progress.clone(),
+        ));
         let (url, run) = start(state.clone(), images)?;
         let socket = session::publish(&state)?;
         thread::Builder::new().name("mdr-html".into()).spawn(run)?;

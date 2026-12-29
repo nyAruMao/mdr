@@ -6,6 +6,7 @@ mod math;
 mod pager;
 mod picture;
 mod preview;
+mod progress;
 mod session;
 mod web;
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -55,6 +56,9 @@ struct Args {
     /// Leave terminal mouse events to the emulator
     #[arg(long)]
     no_mouse: bool,
+    /// Start at the beginning without reading or writing local reading progress
+    #[arg(long, conflicts_with_all=["sessions","selection"])]
+    no_progress: bool,
     /// Image and terminal math graphics mode
     #[arg(long, value_enum, default_value = "auto")]
     images: Images,
@@ -109,12 +113,12 @@ fn run() -> Result<()> {
         Images::Kitty => true,
         Images::Auto => args.html || tty && kitty_terminal(),
     };
-    let state = Arc::new(Session::new(
+    let mut state = Session::new(
         Index::build(text, 64),
         path,
         base,
         if args.html { "html" } else { "terminal" },
-    ));
+    );
     let mut cfg = pager::measure(tty && !args.no_style, images);
     if !args.html && (args.plain || stdin || !tty || !io::stdin().is_terminal()) {
         if !tty {
@@ -123,6 +127,10 @@ fn run() -> Result<()> {
         layout::print(&state, cfg)?;
         return Ok(());
     }
+    if !stdin && !args.no_progress {
+        state.progress = progress::Store::from_env();
+    }
+    let state = Arc::new(state);
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     let _socket = session::publish(&state)
         .map_err(|e| eprintln!("mdr: selection socket unavailable: {e}"))

@@ -661,6 +661,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "siphasher",
  "syntect",
  "tiny_http",
  "unicode-segmentation",

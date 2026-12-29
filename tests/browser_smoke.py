@@ -26,8 +26,11 @@ def read_selection(identifier=None):
 
 
 @contextmanager
-def reader(path, *args):
-    proc = subprocess.Popen([BIN, "--html", "--no-open", *args, path], stdout=subprocess.PIPE, text=True)
+def reader(path, *args, state=None):
+    isolated = TemporaryDirectory()
+    env = dict(os.environ, XDG_STATE_HOME=str(state or isolated.name))
+    proc = subprocess.Popen([BIN, "--html", "--no-open", *args, path],
+                            stdout=subprocess.PIPE, text=True, env=env)
     try:
         url = proc.stdout.readline().strip()
         assert url.startswith("http://127.0.0.1:")
@@ -37,6 +40,7 @@ def reader(path, *args):
     finally:
         proc.send_signal(signal.SIGINT)
         proc.wait(timeout=4)
+        isolated.cleanup()
 
 
 def check_terminal_launch(browser):
@@ -164,6 +168,91 @@ def check_local_links(browser):
         frame(b"\033")
         frame(b"jj\rV")
         assert read_selection()["text"] == "中文"
+
+
+def check_progress(browser):
+    root = Path(os.environ["XDG_RUNTIME_DIR"])
+    state = root / "shared-state"
+    doc = root / "resume.md"
+    paragraphs = [f"passage {i}" for i in range(600)]
+    paragraphs[0] = "# First"
+    paragraphs[340] = "## Chapter"
+    paragraphs[341] = "```\n" + "".join(f"code line {i}\n" for i in range(150)) + "```"
+    paragraphs[570] = "# Last"
+    doc.write_text("\n\n".join(paragraphs))
+    with terminal_smoke.reader(doc, state=state) as frame:
+        frame(b"]")
+    [record] = (state / "mdr/progress").glob("*.json")
+    saved = record.read_bytes()
+    assert json.loads(saved)["location"]["block"] == 340
+    errors = []
+
+    def open_at(address, block):
+        page = browser.new_page(viewport={"width": 1300, "height": 800})
+        page.set_default_timeout(4000)
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.goto(address)
+        page.locator(f'.block.active[data-id="{block}"]').wait_for()
+        page.evaluate("() => keyQueue")
+        assert page.locator(".block").count() <= 192
+        return page
+
+    with reader(doc, state=state) as (url, _):
+        open_at(url + "?block=10", 10).close()
+        open_at(url + "#last", 570).close()
+        page = open_at(url, 340)
+        assert page.locator("#outline .current").inner_text() == "Chapter"
+        assert record.read_bytes() == saved
+        # Scroll deep inside one block. The next process must recover that
+        # offset even though it serves the document on a different port.
+        with page.expect_response(lambda r: r.url == url + "progress" and r.request.method == "POST"):
+            page.keyboard.press("j")
+            page.locator('.block.active[data-id="341"]').wait_for()
+            page.evaluate("scrollBy(0, 1650)")
+        y = page.locator(".block.active").bounding_box()["y"]
+        assert y < -1000
+        position = json.loads(record.read_bytes())["location"]
+        assert position["block"] == 341 and 0.2 < position["fraction"] < 0.7, position
+        page.close()
+    with reader(doc, state=state) as (url, _):
+        page = open_at(url, 341)
+        assert abs(page.locator(".block.active").bounding_box()["y"] - y) <= 2
+        saved = record.read_bytes()
+        page.keyboard.press("V")
+        page.keyboard.press("G")
+        page.locator('.block.active[data-id="599"]').wait_for()
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(650)
+        assert record.read_bytes() == saved
+        page.close()
+        page = open_at(url, 341)
+        # A navigation away immediately after pressing a key must flush.
+        page.keyboard.press("j")
+        page.locator('.block.active[data-id="342"]').wait_for()
+        page.goto(url + "?block=12")
+        page.locator('.block.active[data-id="12"]').wait_for()
+        deadline = monotonic() + 3
+        while json.loads(record.read_bytes())["location"]["block"] != 342:
+            assert monotonic() < deadline, record.read_text()
+            page.wait_for_timeout(20)
+        result = page.evaluate("""async () => (await fetch("progress", {
+            method: "POST", headers: {"Content-Type":"application/json"},
+            body: JSON.stringify({block: 10000, fraction: 0, viewport: 0.5, updated_us: 1})
+        })).status""")
+        assert result == 400
+        page.close()
+    saved = record.read_bytes()
+    with reader(doc, "--no-progress", state=state) as (url, _):
+        page = open_at(url, 0)
+        page.keyboard.press("j")
+        page.locator('.block.active[data-id="1"]').wait_for()
+        assert page.evaluate("() => !performance.getEntriesByType('resource').some(r => r.name.endsWith('/progress'))")
+        page.close()
+    with terminal_smoke.reader(doc, state=state) as frame:
+        frame(b"V")
+        assert read_selection()["text"] == "passage 342"
+    assert record.read_bytes() == saved
+    assert not errors, errors
 
 
 def check_outline(browser):
@@ -427,6 +516,7 @@ def check():
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
         check_terminal_launch(browser)
         check_local_links(browser)
+        check_progress(browser)
         check_outline(browser)
         check_punctuation(browser)
         check_inline_math(browser)

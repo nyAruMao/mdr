@@ -2,6 +2,12 @@ use super::{Action, Mouse, MouseButton, MouseEvent, Pager, Point, layout};
 use std::fmt::Write;
 use unicode_width::UnicodeWidthStr;
 
+#[derive(Clone, Copy)]
+pub(super) struct Outline {
+    pub index: usize,
+    preview: Point,
+}
+
 impl Pager {
     pub(super) fn sidebar_width(&self) -> usize {
         if self.toc.is_none() {
@@ -14,30 +20,54 @@ impl Pager {
     }
 
     pub(super) fn preview_start(&self) -> Point {
-        self.toc.map_or(self.top, |n| Point {
-            block: self.s.doc.headings[n].0,
-            ..Point::default()
-        })
+        self.toc.map_or(self.top, |toc| toc.preview)
+    }
+
+    fn preview_heading(&mut self, index: usize) {
+        self.toc = Some(Outline {
+            index,
+            preview: Point {
+                block: self.s.doc.headings[index].0,
+                ..Point::default()
+            },
+        });
     }
 
     // The preview has its own layout width. Never move the reading position
     // or republish its selection until a heading is confirmed.
     pub(super) fn toggle_toc(&mut self) {
-        let heads = &self.s.doc.headings;
-        if heads.is_empty() {
+        if self.s.doc.headings.is_empty() {
             self.message = "No headings".into();
             return;
         }
-        if self.toc.take().is_none() {
-            self.toc = Some(
-                heads
-                    .partition_point(|h| h.0 <= self.cursor.block)
-                    .saturating_sub(1),
-            );
+        let opening = self.toc.take().is_none();
+        if opening {
+            self.flush_progress();
         }
+        let location = opening.then(|| self.location(self.cursor, 0));
         self.clear();
         self.cache.clear();
         self.previous.clear();
+        if let Some(location) = location {
+            // The left pane follows the containing heading. Keep the right
+            // pane on the reader's actual line until the user navigates.
+            let index = self.s.doc.section(location.block).unwrap_or(0);
+            self.toc = Some(Outline {
+                index,
+                preview: self.cursor.line(),
+            });
+            if self.sidebar_width() < self.cfg.width {
+                let mut preview = self.resolve(location).line();
+                // A synthetic blank after the paragraph belongs to it.
+                // Keep some of that paragraph in view when opening there.
+                if preview.block + 1 < self.s.doc.len() {
+                    preview.row = preview
+                        .row
+                        .min(self.rows(preview.block).len().saturating_sub(2));
+                }
+                self.toc = Some(Outline { index, preview });
+            }
+        }
     }
 
     fn first_heading(&self, index: usize) -> usize {
@@ -48,7 +78,9 @@ impl Pager {
     }
 
     pub(super) fn draw_heading(&self, y: usize, width: usize, text: &mut String) {
-        let Some(index) = self.toc else { return };
+        let Some(Outline { index, .. }) = self.toc else {
+            return;
+        };
         let n = self.first_heading(index) + y;
         let active = n == index;
         let mut label = String::new();
@@ -93,7 +125,9 @@ impl Pager {
                 .saturating_add_signed(action.distance(self.cfg.height).unwrap_or(0))
                 .min(last),
         };
-        self.toc = Some(selected);
+        if selected != index || matches!(action, Action::First | Action::Last) {
+            self.preview_heading(selected);
+        }
     }
 
     pub(super) fn toc_mouse(&mut self, event: MouseEvent, index: usize) {
@@ -111,8 +145,10 @@ impl Pager {
                     }
                 }
             }
-            Mouse::ScrollUp => self.toc = Some(index.saturating_sub(3)),
-            Mouse::ScrollDown => self.toc = Some((index + 3).min(self.s.doc.headings.len() - 1)),
+            Mouse::ScrollUp if index > 0 => self.preview_heading(index.saturating_sub(3)),
+            Mouse::ScrollDown if index + 1 < self.s.doc.headings.len() => {
+                self.preview_heading((index + 3).min(self.s.doc.headings.len() - 1))
+            }
             _ => {}
         }
     }

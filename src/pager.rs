@@ -4,8 +4,8 @@ mod keys;
 mod toc;
 use crate::{
     STOP,
-    layout::{self, Config, Point, Row, Selection},
-    links,
+    layout::{self, Config, Location, Point, Row, Selection},
+    links, progress,
     session::{Session, Span},
     web,
 };
@@ -21,7 +21,7 @@ use std::{
     fmt::Write as _,
     io::{self, Write as _},
     sync::{Arc, atomic::Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn measure(style: bool, images: bool) -> Config {
@@ -71,6 +71,13 @@ impl Drop for Screen {
     }
 }
 
+struct PendingPosition {
+    cursor: Point,
+    screen_row: usize,
+    changed_us: u64,
+    due: Instant,
+}
+
 struct Pager {
     s: Session,
     cfg: Config,
@@ -82,12 +89,13 @@ struct Pager {
     drag: Option<Point>,
     history: VecDeque<(usize, Point, Point)>,
     future: Vec<(usize, Point, Point)>,
-    toc: Option<usize>,
+    toc: Option<toc::Outline>,
     choice: Option<usize>,
     message: String,
     pending_g: bool,
     visible: HashMap<Point, u32>,
     previous: Vec<String>,
+    pending_position: Option<PendingPosition>,
 }
 impl Pager {
     fn new(s: &Session, cfg: Config) -> Self {
@@ -108,6 +116,7 @@ impl Pager {
             pending_g: false,
             visible: HashMap::new(),
             previous: vec![],
+            pending_position: None,
         }
     }
     fn rows(&mut self, i: usize) -> &[Row] {
@@ -129,6 +138,39 @@ impl Pager {
     }
     fn row(&mut self, p: Point) -> &Row {
         &self.rows(p.block)[p.row]
+    }
+    fn location(&mut self, point: Point, screen_row: usize) -> Location {
+        let spacer = point.block + 1 < self.s.doc.len();
+        Location::capture(self.rows(point.block), point, screen_row, spacer)
+    }
+    fn resolve(&mut self, location: Location) -> Point {
+        let spacer = location.block + 1 < self.s.doc.len();
+        location.resolve(self.rows(location.block), spacer)
+    }
+    fn resume(&mut self) {
+        if let Some(location) = self
+            .s
+            .progress
+            .as_ref()
+            .and_then(|store| store.load(&self.s))
+        {
+            self.cursor = self.resolve(location);
+            self.goal = self.cursor.col;
+            self.top = self.advance(self.cursor, false, location.screen_row(self.cfg.height));
+        }
+    }
+    fn flush_progress(&mut self) -> bool {
+        let Some(pending) = self.pending_position.take() else {
+            return false;
+        };
+        let location = self.location(pending.cursor, pending.screen_row);
+        if let Some(store) = &self.s.progress
+            && let Err(e) = store.save(&self.s, location, pending.changed_us)
+        {
+            self.message = format!("Cannot save position: {e}");
+            return true;
+        }
+        false
     }
     fn clamp(&mut self, mut p: Point) -> Point {
         p.block = p.block.min(self.s.doc.len().saturating_sub(1));
@@ -282,6 +324,9 @@ impl Pager {
             self.push_history();
             self.switch(dest);
             self.position(target);
+            if !href.contains('#') {
+                self.resume();
+            }
             return;
         }
         let Some(target) = self.s.doc.resolve(href) else {
@@ -301,6 +346,7 @@ impl Pager {
         self.anchor = None;
         self.choice = None;
         if self.s.number != dest.number {
+            self.flush_progress();
             self.clear();
             self.cache.clear();
             self.previous.clear();
@@ -377,20 +423,12 @@ impl Pager {
         }
     }
     fn resize(&mut self, cfg: Config) {
+        self.flush_progress();
         // The outline preview wraps at a different width from the document.
         if self.toc.take().is_some() {
             self.cache.clear();
         }
-        // One paragraph can contain several pictures. Rescaling the first
-        // one moves every row of the next, so remember which one we're on.
-        let mut cursor = self.cursor;
-        let image = if self.cfg.images {
-            pictures(self.rows(cursor.block))
-                .enumerate()
-                .find(|(_, rows)| rows.contains(&cursor.row))
-        } else {
-            None
-        };
+        let location = self.location(self.cursor, cfg.height / 3);
         self.previous.clear();
         self.cfg = cfg;
         self.cache.clear();
@@ -400,14 +438,8 @@ impl Pager {
         if self.anchor.take().is_some() {
             self.message = "Resized: selection cancelled".into();
         }
-        if let Some((index, old)) = image
-            && let Some(new) = pictures(self.rows(cursor.block)).nth(index)
-        {
-            // Map the old cell's centre into the new height.
-            let offset = cursor.row - old.start;
-            cursor.row = new.start + (2 * offset + 1) * new.len() / (2 * old.len());
-        }
-        self.cursor = self.clamp(cursor);
+        self.cursor = self.resolve(location);
+        self.goal = self.cursor.col;
         self.top = self.advance(self.cursor, false, cfg.height / 3);
     }
     fn action(&mut self, action: Action) -> bool {
@@ -420,8 +452,8 @@ impl Pager {
         if action == Quit {
             return false;
         }
-        if let Some(index) = self.toc {
-            self.toc_action(action, index);
+        if let Some(outline) = self.toc {
+            self.toc_action(action, outline.index);
             return true;
         }
         let p = self.cursor;
@@ -566,8 +598,8 @@ impl Pager {
         self.message.clear();
         self.pending_g = false;
         self.choice = None;
-        if let Some(index) = self.toc {
-            return self.toc_mouse(event, index);
+        if let Some(outline) = self.toc {
+            return self.toc_mouse(event, outline.index);
         }
         let (x, y) = (event.column as usize, event.row as usize);
         use MouseButton::{Left, Right};
@@ -626,7 +658,7 @@ impl Pager {
         }
     }
 
-    fn draw(&mut self) -> io::Result<()> {
+    fn draw(&mut self, moved: bool) -> io::Result<()> {
         let id = self.sync();
         let side = self.sidebar_width();
         let sel = if side == 0 { self.selection() } else { None };
@@ -705,10 +737,10 @@ impl Pager {
                 name
             )
         };
-        let status = if let Some(n) = self.toc {
+        let status = if let Some(outline) = self.toc {
             format!(
                 " TOC  {}/{}  j/k  Enter jump  t close  O HTML  {}",
-                n + 1,
+                outline.index + 1,
                 self.s.doc.headings.len(),
                 self.message
             )
@@ -726,6 +758,20 @@ impl Pager {
             && let Some(y) = positions.iter().position(|p| *p == self.cursor.line())
         {
             let cursor = self.cursor;
+            // Record confirmed reading motions only. Delay both the logical
+            // offset calculation and disk I/O while moving through a block.
+            if moved && self.anchor.is_none() && self.drag.is_none() && self.s.progress.is_some() {
+                let due = self
+                    .pending_position
+                    .as_ref()
+                    .map_or_else(|| Instant::now() + Duration::from_millis(500), |p| p.due);
+                self.pending_position = Some(PendingPosition {
+                    cursor,
+                    screen_row: y,
+                    changed_us: progress::now_us(),
+                    due,
+                });
+            }
             let col = self.row(cursor).cursor_col(cursor.col);
             write!(out, "\x1b[{};{}H\x1b[?25h", y + 1, col + 1).unwrap();
         }
@@ -738,12 +784,6 @@ impl Pager {
             let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
         }
     }
-}
-fn pictures(rows: &[Row]) -> impl Iterator<Item = std::ops::Range<usize>> {
-    rows.iter().enumerate().filter_map(|(i, row)| {
-        let g = row.graphic.as_ref()?;
-        (g.offset == 0).then_some(i..i + g.image.rows)
-    })
 }
 // A terminal that ignores OSC 66 would silently drop the entire exponent.
 // Probe width and scale on the empty alternate screen. From column one
@@ -759,11 +799,23 @@ pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::
     cfg.text_sizing =
         cfg.style && cfg.width >= 4 && crate::kitty_terminal() && supports_text_sizing()?;
     let mut pager = Pager::new(s, cfg);
-    pager.draw()?;
+    pager.resume();
+    pager.draw(false)?;
     while !STOP.load(Ordering::Relaxed) {
+        if pager
+            .pending_position
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.due)
+            && pager.flush_progress()
+        {
+            pager.draw(false)?;
+        }
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
+        let before = (pager.s.number, pager.cursor, pager.top);
+        let selecting = pager.anchor.is_some();
+        let mut clicked = false;
         match event::read()? {
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 let action = keys::decode(k, &mut pager.pending_g);
@@ -788,18 +840,25 @@ pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::
                     break;
                 }
             }
-            Event::Mouse(e) if mouse => pager.mouse(e),
+            Event::Mouse(e) if mouse => {
+                clicked = pager.drag.is_some() && matches!(e.kind, Mouse::Up(MouseButton::Left));
+                pager.mouse(e);
+            }
             Event::Resize(..) => {
                 pager.clear();
                 pager.resize(Config {
                     text_sizing: cfg.text_sizing,
                     ..measure(cfg.style, cfg.images)
                 });
+                pager.draw(false)?;
+                continue;
             }
             _ => continue,
         }
-        pager.draw()?;
+        let moved = !selecting && (clicked || before != (pager.s.number, pager.cursor, pager.top));
+        pager.draw(moved)?;
     }
+    pager.flush_progress();
     s.update(None, None);
     pager.clear();
     Ok(())
@@ -923,12 +982,67 @@ mod tests {
     }
 
     #[test]
+    fn toc_opens_on_the_current_passage_and_centers_its_heading() {
+        let text: String = (0..80)
+            .map(|i| format!("# Part {i}\n\nintro\n\nbody {i}\n\n"))
+            .collect();
+        let s = reader(&text);
+        let mut p = Pager::new(&s, CFG);
+        let block = 3 * 57 + 2;
+        p.position(block);
+        let before = (p.top, p.cursor);
+        keys(&mut p, "t");
+        let mut label = String::new();
+        p.draw_heading(CFG.height / 2, p.sidebar_width(), &mut label);
+        assert!(label.contains("> Part 57"));
+        assert_eq!(p.page()[0].block, block);
+        keys(&mut p, "j");
+        assert_eq!(p.page()[0].block, block + 1);
+        keys(&mut p, "t");
+        assert_eq!((p.top, p.cursor), before);
+        keys(&mut p, "jt");
+        assert_eq!(p.preview_start(), before.1);
+        keys(&mut p, "gg");
+        assert_eq!(p.preview_start().block, 0);
+        keys(&mut p, "t");
+        assert_eq!(p.cursor.row, 1);
+    }
+
+    #[test]
+    fn toc_and_resize_keep_the_same_text_after_wrapping() {
+        let s = reader(&format!(
+            "# Title\n\n{}定位{}",
+            "文字 ".repeat(55),
+            "more ".repeat(30)
+        ));
+        let mut p = Pager::new(&s, CFG);
+        p.position(1);
+        for _ in 0..110 {
+            keys(&mut p, "w");
+        }
+        keys(&mut p, "v");
+        assert_eq!(s.read(None, false).unwrap()["text"], "定");
+        let before = (p.top, p.cursor);
+        keys(&mut p, "t");
+        let start = p.preview_start();
+        let mut line = String::new();
+        p.row(start).draw(&mut line, false, None);
+        assert!(line.contains('定'), "{line}");
+        keys(&mut p, "t");
+        assert_eq!((p.top, p.cursor), before);
+        key(&mut p, Key::Esc);
+        p.resize(Config { width: 26, ..CFG });
+        keys(&mut p, "v");
+        assert_eq!(s.read(None, false).unwrap()["text"], "定");
+    }
+
+    #[test]
     fn toc_preview_and_jump_history() {
         let s = reader("# One\n\nhello\n\n## Two\n\nworld\n\n# Three");
         let mut p = Pager::new(&s, CFG);
         keys(&mut p, "jjvtj");
         let id = p.sync();
-        assert_eq!(p.toc, Some(1));
+        assert_eq!(p.toc.unwrap().index, 1);
         assert_eq!(p.preview_start().block, 2);
         assert_eq!(p.cursor.block, 1);
         assert_eq!(s.read(None, false).unwrap()["text"], "h");

@@ -1,6 +1,7 @@
 //! Block-local terminal layout. Positions use display cells, never UTF-8 offsets.
 mod clipboard;
 mod panel;
+mod position;
 mod table;
 
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
     session::Session,
 };
 use clipboard::Literal;
+pub use position::Location;
 use pulldown_cmark::{Event, Tag, TagEnd};
 use std::{
     fmt::Write,

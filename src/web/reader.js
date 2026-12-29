@@ -38,6 +38,7 @@ function setCurrent(i, reveal = false) {
     blocks[i].scrollIntoView({block: tall ? "start" : "center"});
   }
   progress();
+  rememberPosition();
 }
 
 // Binary search the ordered placeholders without measuring the entire document.
@@ -248,6 +249,7 @@ async function load(index) {
       chunk.style.height = "";
       register(index);
       progress();
+      if (waitingForBlock) rememberPosition();
       return true;
     } catch {
       message("加载正文失败，请检查本地服务");
@@ -286,6 +288,12 @@ theme(matchMedia("(prefers-color-scheme: dark)").matches);
 $("#theme").onclick = () => theme(!document.documentElement.classList.contains("dark"));
 
 function reset() {
+  if (tracking && (mode || inReader())) {
+    // A selection can scroll synchronously and dispatch its scroll event
+    // after Escape. Treat its final position as a baseline, not a movement.
+    lastPosition = readingPosition();
+    waitingForBlock = false;
+  }
   if (virtual) markRange(false);
   mode = "";
   CSS.highlights?.delete("caret");
@@ -356,6 +364,54 @@ addEventListener("popstate", event => {
   keyQueue = restoreLocation(event.state);
 });
 
+// Use the active passage for key movements and the first visible passage
+// after scrolling it off screen. This also works inside a very tall block.
+const saveProgress = article.dataset.progress === "on";
+let tracking = false, waitingForBlock = false, lastPosition;
+let unsaved, saveTimer, saveWarning = false;
+function readingPosition() {
+  const block = currentVisible() ? blocks[current] : visibleBlock();
+  if (!block) return;
+  const rect = block.getBoundingClientRect();
+  return {block: +block.dataset.id, top: rect.top, height: rect.height};
+}
+
+function rememberPosition() {
+  if (!tracking) return;
+  const pos = readingPosition();
+  const selecting = mode || inReader();
+  waitingForBlock = !pos && !selecting;
+  if (!pos) return; // Retry after a placeholder has been loaded.
+  // Replacing a placeholder above the viewport can change scrollY without
+  // changing the passage on screen. Allow for subpixel scroll anchoring.
+  const prev = lastPosition;
+  if (prev?.block === pos.block && Math.abs(prev.top - pos.top) < 1) return;
+  lastPosition = pos;
+  if (selecting) return;
+  const fraction = Math.min(1, Math.max(0, (90 - pos.top) / Math.max(1, pos.height)));
+  const viewport = Math.min(1, Math.max(0, (pos.top + fraction * pos.height) / innerHeight));
+  unsaved = {block: pos.block, fraction, viewport,
+             updated_us: Math.floor((performance.timeOrigin + performance.now()) * 1000)};
+  saveTimer ??= setTimeout(flushPosition, 500);
+}
+
+async function flushPosition() {
+  if (!unsaved) return;
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  const body = JSON.stringify(unsaved);
+  unsaved = undefined;
+  try {
+    const response = await fetch("progress", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body, keepalive: true
+    });
+    if (!response.ok) throw Error();
+  } catch {
+    if (!saveWarning) message("无法保存阅读进度");
+    saveWarning = true;
+  }
+}
+
 let activeHeading;
 function progress() {
   const length = document.documentElement.scrollHeight - innerHeight;
@@ -396,7 +452,10 @@ chunks.forEach((chunk, index) => {
   if (index) chunk.style.height = 64 * +chunk.dataset.count + "px";
   observer.observe(chunk);
 });
-addEventListener("scroll", progress, {passive: true});
+addEventListener("scroll", () => {
+  progress();
+  rememberPosition();
+}, {passive: true});
 addEventListener("resize", () => {
   // The outline may just have changed from hidden to visible.
   activeHeading?.button.classList.remove("current");
@@ -681,6 +740,7 @@ async function sync(data, leaving = false) {
   }
 }
 addEventListener("pagehide", () => {
+  flushPosition();
   cancelMotions();
   cancelAnimationFrame(frame);
   frame = 0;
@@ -689,6 +749,7 @@ addEventListener("pagehide", () => {
 addEventListener("pageshow", scheduleSync);
 // A tab switch to the calling tool may suspend animation frames.
 document.addEventListener("visibilitychange", () => {
+  if (document.hidden) flushPosition();
   if (document.hidden && frame) flushSelection();
 });
 identifier.onmousedown = event => event.preventDefault();
@@ -852,9 +913,28 @@ async function motion(key, repeat, epoch) {
 }
 
 // Initial navigation may synchronously reset a selection in the first chunk.
-const initialBlock = new URLSearchParams(location.search).get("block");
-if (location.hash || history.state) keyQueue = restoreLocation(history.state);
-else if (initialBlock !== null && /^\d+$/.test(initialBlock) && +initialBlock < totalBlocks) {
-  history.replaceState({block: +initialBlock}, "", location.pathname);
-  keyQueue = restoreLocation(history.state);
+async function startReading() {
+  const initialBlock = new URLSearchParams(location.search).get("block");
+  if (location.hash || history.state) return restoreLocation(history.state);
+  if (initialBlock !== null && /^\d+$/.test(initialBlock) && +initialBlock < totalBlocks) {
+    history.replaceState({block: +initialBlock}, "", location.pathname);
+    return restoreLocation(history.state);
+  }
+  if (!saveProgress) return;
+  const token = navigation;
+  const saved = await (await fetch("progress")).json();
+  if (!saved || token !== navigation || scrollY || !await jump(saved.block)) return;
+  const rect = blocks[saved.block].getBoundingClientRect();
+  // Keep a short paragraph in view. For long blocks return to the same
+  // fraction, even when the size of the viewport or the font has changed.
+  if (saved.viewport != null || saved.fraction > 0) {
+    const y = saved.viewport != null ? saved.viewport * innerHeight : 90;
+    scrollBy(0, rect.top + saved.fraction * rect.height - y);
+  }
 }
+keyQueue = startReading().catch(() => message("无法恢复阅读进度")).finally(() => {
+  // Simply opening an existing link or an idle tab must not overwrite a
+  // newer position in another window.
+  lastPosition = readingPosition();
+  tracking = saveProgress;
+});

@@ -27,11 +27,13 @@ def mouse(button, x, y, up=False):
 
 
 @contextmanager
-def reader(path, *args, report_column=None):
+def reader(path, *args, report_column=None, state=None):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 50, 500, 200))
     original = termios.tcgetattr(slave)
     env = os.environ.copy()
+    isolated = TemporaryDirectory()
+    env["XDG_STATE_HOME"] = str(state or isolated.name)
     env.pop("KITTY_WINDOW_ID", None)
     env["TERM"] = "xterm-kitty" if report_column is not None else "xterm-256color"
     process = subprocess.Popen([BIN, path, *args], stdin=slave, stdout=slave, stderr=slave, env=env)
@@ -74,6 +76,80 @@ def reader(path, *args, report_column=None):
             process.wait()
         os.close(master)
         os.close(slave)
+        isolated.cleanup()
+
+
+def check_progress(temp):
+    path = Path(temp) / "resume.md"
+    state = Path(temp) / "state"
+    doc = "# One\n\n" + "\n\n".join(f"paragraph-{i:03d}" for i in range(50)) + "\n\n# Two\n\nfinish"
+    path.write_text(doc)
+    with reader(path, state=state) as frame:
+        frame(b"j" * 42 + b"ll")
+        outline = frame(b"t")
+        assert b"> One" in outline and b"paragraph-020" in outline
+        assert b"paragraph-019" not in outline and b"paragraph-000" not in outline
+        assert b"finish" in frame(b"j")
+        frame(b"t")
+        frame(b"VG")  # A selection to the end is not a new reading location.
+    [record] = (state / "mdr/progress").glob("*.json")
+    saved = record.read_bytes()
+    assert b"paragraph" not in saved and b"resume.md" not in saved
+    with reader(path, state=state) as frame:
+        assert b"\033[9;3H\033[?25h" in frame.first
+        frame(b"v")
+        pos = query("--selection")
+        assert (pos["first_block"], pos["text"]) == (21, "r"), pos
+    with reader(path, "--no-progress", state=state) as frame:
+        assert b"paragraph-000" in frame.first
+        frame(b"G")
+    env = dict(os.environ, XDG_STATE_HOME=str(state))
+    for flags in [[], ["--plain"]]:
+        printed = subprocess.check_output([BIN, *flags, path], env=env)
+        assert b"paragraph-000" in printed and b"finish" in printed
+    assert record.read_bytes() == saved
+    path.write_text("# Preface\n\nnew paragraph\n\n" + doc)
+    with reader(path, state=state) as frame:
+        frame(b"V")
+        assert query("--selection")["text"] == "paragraph-020"
+        frame(b"\033")
+        frame(b"gg")
+    with reader(path, state=state) as frame:
+        assert b"Preface" in frame.first
+        frame(b"jj")
+        deadline = time.monotonic() + 3
+        while json.loads(record.read_bytes())["location"]["block"] != 1:
+            assert time.monotonic() < deadline, "no periodic save"
+            time.sleep(0.05)
+        frame(b"jj")
+    assert json.loads(record.read_bytes())["location"]["block"] == 2
+    # A newer window wins even when an idle older one quits later.
+    with reader(path, state=state) as frame:
+        frame(b"jj")
+        with reader(path, state=state) as newer:
+            newer(b"G")
+    with reader(path, state=state) as frame:
+        assert b"finish" in frame.first
+    record.write_text("{")
+    with reader(path, state=state) as frame:
+        assert b"Preface" in frame.first
+        frame(b"jj")
+    assert json.loads(record.read_bytes())["location"]["block"] == 1
+    # The destination's own record is used only for links without a target.
+    book = Path(temp) / "shelf.md"
+    book.write_text("[continue](resume.md)\n\n[start](resume.md#preface)")
+    with reader(book, state=state) as frame:
+        frame(b"\rV")
+        assert query("--selection")["text"] == "new paragraph"
+        frame(b"\033")
+        frame(b"jj\x0f")
+        assert json.loads(record.read_bytes())["location"]["block"] == 2
+        frame(b"jj\rV")
+        assert query("--selection")["text"] == "Preface"
+    # If the state directory is unavailable, the book remains readable.
+    with reader(path, state=record) as frame:
+        assert b"Preface" in frame.first
+        frame(b"jj")
 
 
 def check_image_scroll(temp):
@@ -308,6 +384,7 @@ def check(temp):
 if __name__ == "__main__":
     with TemporaryDirectory() as temp:
         os.environ["XDG_RUNTIME_DIR"] = temp
+        check_progress(temp)
         check_image_scroll(temp)
         check_formula_center(temp)
         check_math_text(temp)

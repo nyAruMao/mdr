@@ -295,6 +295,11 @@ impl Index {
     pub fn len(&self) -> usize {
         self.blocks.len()
     }
+    pub fn section(&self, block: usize) -> Option<usize> {
+        self.headings
+            .partition_point(|h| h.0 <= block)
+            .checked_sub(1)
+    }
     pub fn range(&self, chunk: usize) -> Range<usize> {
         self.starts[chunk]..self.starts.get(chunk + 1).copied().unwrap_or(self.len())
     }

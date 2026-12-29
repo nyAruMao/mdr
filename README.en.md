@@ -109,6 +109,14 @@ The reader loads the source and indexes top-level blocks, line offsets, headings
 
 The terminal caches up to twice the viewport height plus four blocks. The browser loads the outline and first chunk, then fetches nearby chunks and replaces distant content with placeholders. Each chunk contains up to 64 blocks, splitting earlier near 16 KiB. Plain output processes the entire document. Unicode layouts and browser MathML share a 128-entry cache. A separate cache holds up to 32 formula images. Selections and document caches are ephemeral.
 
+## Resume reading
+
+Both views share the last reading position for each file. Movements are saved at most twice per second, with a final save on terminal exit, file changes or leaving the page. Opening a file, previewing a chapter or extending a selection leaves the saved position alone. Explicit anchors, history navigation and the block requested by `O` take precedence.
+
+The reader tracks a block and an offset within it. It uses fingerprints of the passage, its neighbors and heading to find the passage again after edits. The terminal also remembers the logical line, column and cursor row on screen. Resuming across views or after edits is approximate. Renaming or moving a file starts a new record because the key comes from its canonical path.
+
+Each record is a small JSON file under `$XDG_STATE_HOME/mdr/progress/`, normally `~/.local/state/mdr/progress/`. It stores no literal filename, path, text or selection. Run `mdr --no-progress book.md` or `mdr --html --no-progress book.md` to read from the start without changing the record. Standard input and plain output also bypass progress.
+
 ## Terminal keys
 
 | Keys | Action |
@@ -119,8 +127,8 @@ The terminal caches up to twice the viewport height plus four blocks. The browse
 | `w` / `b` | Next or previous word start |
 | `0` / `$` | Start or end of line |
 | `[` / `]` | Previous or next heading |
-| `t` | Toggle the outline and chapter preview |
-| `O` | Open the current block or previewed heading in the browser |
+| `t` | Toggle the outline with the current heading highlighted and the current passage in view |
+| `O` | Open the current or previewed block in the browser |
 | Enter / Shift-Tab | Follow a link or cycle through links in the current block |
 | Ctrl-O or Backspace | Go back |
 | Tab or Ctrl-I | Go forward, or cycle links if there is no forward history |
@@ -129,7 +137,7 @@ The terminal caches up to twice the viewport height plus four blocks. The browse
 | Ctrl-U / Ctrl-D | Scroll half a page up or down |
 | `q` or Ctrl-C | Quit and restore the terminal |
 
-In the outline use `j/k`, arrows, the wheel, paging keys or `gg/G`. Click a heading or press Enter to jump. Esc, `q` or `t` cancels the preview. Narrow windows show the outline alone.
+The preview starts at the cursor. Moving through the outline with `j/k`, arrows, the wheel, paging keys or `gg/G` previews the start of a chapter. Click a heading or press Enter to jump. Esc, `q` or `t` returns to the original location and selection. Narrow windows show the outline alone.
 
 Uppercase `O` shares the document index with a separate browser session. The sessions keep independent selections. Quitting the terminal stops its browser service. Run `mdr --html file.md` for an independent service.
 

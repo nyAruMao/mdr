@@ -40,6 +40,7 @@ struct Live {
 pub struct Session {
     file: Arc<Document>,
     pub library: Arc<Library>,
+    pub progress: Option<crate::progress::Store>,
     pub sid: String,
     pub view: &'static str,
     live: Arc<Mutex<Live>>,
@@ -54,9 +55,13 @@ impl std::ops::Deref for Session {
 
 impl Session {
     pub fn new(doc: Index, path: PathBuf, base: PathBuf, view: &'static str) -> Self {
-        Self::view(Arc::new(Library::new(doc, path, base)), view)
+        Self::view(Arc::new(Library::new(doc, path, base)), view, None)
     }
-    pub fn view(library: Arc<Library>, view: &'static str) -> Self {
+    pub fn view(
+        library: Arc<Library>,
+        view: &'static str,
+        progress: Option<crate::progress::Store>,
+    ) -> Self {
         let file = library.first.clone();
         let live = Live {
             active: file.clone(),
@@ -67,6 +72,7 @@ impl Session {
         Self {
             file,
             library,
+            progress,
             sid: random(6),
             view,
             live: Arc::new(Mutex::new(live)),
