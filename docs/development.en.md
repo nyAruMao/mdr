@@ -1,0 +1,57 @@
+# Building and testing mdr
+
+[mdr](../README.en.md) · [简体中文](development.md)
+
+## Run from source
+
+Use Rust 1.99 or later and Cargo on Unix. Run all commands from the repository root. This command opens the demo without installing mdr.
+
+```sh
+cargo run --release --locked -- demo.md
+```
+
+The executable embeds the browser assets and math font. You can copy `target/release/mdr` to another machine on the same platform. Keep local images alongside their documents. Reading requires no Python, Node.js or TeX Live.
+
+## Build and test
+
+```sh
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --release --locked
+```
+
+### Optional end-to-end tests
+
+Set `MDR_BIN` to choose a binary for the optional end-to-end checks. Terminal tests use the Python standard library. Browser tests need Playwright and Chromium.
+
+```sh
+python3 tests/terminal_smoke.py
+python3 tests/browser_smoke.py
+```
+
+### Watch selections in Kitty
+
+Build the release binary first, then start the Kitty session.
+
+```sh
+kitty --session tests/selection.kitty-session
+```
+
+The session opens `demo.md` in the terminal and browser. The lower pane checks selection IDs every 100 ms and reads the text when an ID changes. Press `q` there to stop the preview and its browser server.
+
+Use `mdr --watch demo.md` to monitor an existing reader, or add `--html` to start a browser session too. See [live selections](selections.en.md) for the JSON interface.
+
+## Loading and caching
+
+The reader loads the source and [indexes](../src/document.rs) top-level blocks, line offsets, headings, anchors, and reference definitions. Both views lay out blocks on demand. A single large table, list, or code block still loads as a unit. The opening document stays in memory alongside a cache of up to three linked documents.
+
+| Cache | Limit |
+| --- | --- |
+| Terminal layout | Twice the viewport height in rows, plus four blocks |
+| Browser chunk | Up to 64 blocks, split earlier around 16 KiB |
+| Unicode and MathML formulas | 128 entries shared between views |
+| Formula images | 32 entries |
+
+The browser loads the outline and first chunk, fetches nearby chunks as you scroll, and replaces distant chunks with placeholders of the same height. Responses use `Cache-Control: no-store`. Plain output processes the entire document.
+
+Document caches and selections expire when the reader closes. [Reading progress](reading.en.md#reading-progress) is stored separately.
