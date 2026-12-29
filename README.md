@@ -114,7 +114,7 @@ flowchart LR
 
 - 终端缓存最近排版的块，上限为视口行数的两倍加四。浏览器每组最多 64 块，约 16 KiB 后提前分组。启动时加载目录和第一组，滚动时请求附近正文，以等高占位替换离屏组。直接打印时逐块输出全文。
 - 终端移动选区只更新端点。两版在读取时才提取中间块。读取期间若选区变化，旧 ID 返回 `null`。
-- 文档索引和排版缓存只在进程内。MathML 和公式图片分别缓存最近 128 和 32 个结果。网页响应使用 `Cache-Control: no-store`。关闭阅读器后不保留文档或选区缓存，运行时目录只用于本机通信。
+- 文档索引和排版缓存只在进程内。终端 Unicode 排版与浏览器 MathML 共用 128 项公式缓存。公式图片另缓存 32 项。网页响应使用 `Cache-Control: no-store`。关闭阅读器后不保留文档或选区缓存，运行时目录只用于本机通信。
 
 ## 终端阅读操作
 
@@ -157,9 +157,13 @@ $$
 k=1       2
 ```
 
-渲染器参考 [Codex TUI 的公式排版](https://github.com/openai/codex/blob/main/codex-rs/tui/src/markdown_render/math/render.rs)，行内和简单独立公式优先用 Unicode，保留可复制的文字。支持常用希腊字母、上下标、根式、分式、求和、积分及简单的 `matrix`、`pmatrix`、`bmatrix`、`vmatrix` 和 `aligned` 环境。没有对应 Unicode 字符的上下标保留分组。代码中的公式保持原样。
+两版都用 math-core 解析 TeX。终端参考 [Codex TUI 的公式排版](https://github.com/openai/codex/blob/main/codex-rs/tui/src/markdown_render/math/render.rs)，把 MathML 结构排成可选取的 Unicode 文字。行内公式始终用文字，独立公式可以分行对齐分式、求和上下限和矩阵。代码中的公式保持原样。
 
-启用 Kitty 图形后，分段函数、带次数的根式、嵌套分式等复杂独立公式可以显示为透明 PNG。终端由 latex-rust 用内嵌的 STIX Two Math 字体栅格化。两版的公式引擎支持范围略有不同。遇到不支持的语法、中文字体限制或空间不足时回退到字符排版或源码。`--images off` 同时关闭终端图形公式。无需 TeX Live、Node.js 或在线服务。
+全屏阅读时，mdr 自动检测 [Kitty 文字缩放协议](https://sw.kovidgoyal.net/kitty/text-sizing-protocol/)。支持时，`\mathcal X` 等花体字母各用两列，正文大小不变。没有现成 Unicode 上下标的组合也能升降显示，例如 `e^{i\pi}` 中的 `iπ`。`--images off` 仍然支持这些效果。在其他终端、纯文本输出或使用 `--no-style` 时，花体字母按普通字宽显示，上下标无法完整转换时保留 `e^{iπ}` 这样的分组。
+
+用 `mdr --selection` 读取整个例子会得到 `e^{iπ}`，单独选中上标会得到 `iπ`。加上 `--context` 可以读取包含原始 TeX 的 Markdown 块。
+
+启用 Kitty 图形后，分段函数、带次数的根式、嵌套分式等复杂独立公式可以显示为透明 PNG。终端由 latex-rust 用内嵌的 STIX Two Math 字体栅格化。图形引擎和 math-core 支持的语法略有不同。遇到不支持的语法、中文字体限制或空间不足时回退到字符排版或源码。`--images off` 同时关闭终端图形公式。无需 TeX Live、Node.js 或在线服务。
 
 为避免小字号下的笔画相碰，终端图形公式固定用 10 pt 排版，按终端行高调整输出分辨率。在 `cases` 的单元格里，外层 `\frac` 按 `\dfrac` 显示，需要紧凑排版可显式使用 `\tfrac`。这些调整保留原始 TeX，选区读取和网页排版不变。
 

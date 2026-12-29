@@ -39,6 +39,7 @@ pub fn measure(style: bool, images: bool) -> Config {
         cell,
         images,
         style,
+        text_sizing: false,
     }
 }
 
@@ -704,9 +705,19 @@ fn pictures(rows: &[Row]) -> impl Iterator<Item = std::ops::Range<usize>> {
         (g.offset == 0).then_some(i..i + g.image.rows)
     })
 }
-pub fn run(s: &Session, cfg: Config, mouse: bool, html_images: bool) -> io::Result<()> {
+// A terminal that ignores OSC 66 would silently drop the entire exponent.
+// Probe width and scale on the empty alternate screen. From column one
+// each space must advance two cells. Crossterm preserves unrelated keys.
+fn supports_text_sizing() -> io::Result<bool> {
+    io::stdout().write_all(b"\x1b[H\x1b]66;w=2; \x1b\\\x1b]66;s=2; \x1b\\")?;
+    Ok(matches!(crossterm::cursor::position(), Ok((4, 0))))
+}
+
+pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::Result<()> {
     let mut browser = None;
     let _screen = Screen::enter(mouse)?;
+    cfg.text_sizing =
+        cfg.style && cfg.width >= 4 && crate::kitty_terminal() && supports_text_sizing()?;
     let mut pager = Pager::new(s, cfg);
     pager.draw()?;
     while !STOP.load(Ordering::Relaxed) {
@@ -740,7 +751,10 @@ pub fn run(s: &Session, cfg: Config, mouse: bool, html_images: bool) -> io::Resu
             Event::Mouse(e) if mouse => pager.mouse(e),
             Event::Resize(..) => {
                 pager.clear();
-                pager.resize(measure(cfg.style, cfg.images));
+                pager.resize(Config {
+                    text_sizing: cfg.text_sizing,
+                    ..measure(cfg.style, cfg.images)
+                });
             }
             _ => continue,
         }
@@ -771,6 +785,7 @@ mod tests {
         height: 10,
         images: false,
         style: true,
+        text_sizing: false,
         cell: (10, 20),
     };
     fn key(p: &mut Pager, code: Key) {
@@ -1294,6 +1309,61 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn kitty_math_cells_survive_wraps_and_selection() {
+        let raw = r"前$\mathcal X$后 $e^{i\pi} + 1 = 0$ 和 $\mathcal F_{\theta}$";
+        let s = reader(raw);
+        for width in 2..=48 {
+            let mut p = Pager::new(
+                &s,
+                Config {
+                    width,
+                    text_sizing: true,
+                    images: true,
+                    ..CFG
+                },
+            );
+            for row in p.rows(0) {
+                assert!(row.graphic.is_none() && row.width <= width);
+            }
+            keys(&mut p, "VG");
+            let item = s.read(None, true).unwrap();
+            assert_eq!(
+                item["text"], "前𝒳后 e^{iπ} + 1 = 0 和 ℱ_{θ}",
+                "width={width}"
+            );
+            assert_eq!(item["markdown"], raw);
+        }
+    }
+
+    #[test]
+    fn kitty_math_keeps_two_column_letters_clickable_and_centered() {
+        let cfg = Config {
+            text_sizing: true,
+            images: true,
+            ..CFG
+        };
+        let s = reader("[$\\mathcal X$](#end) 后\n\n# end");
+        let mut p = Pager::new(&s, cfg);
+        let row = p.row(p.cursor);
+        assert_eq!(row.next_col(0), 2);
+        for x in [0, 1] {
+            assert_eq!(row.snap(x), 0);
+            assert_eq!(row.screen_link(x).as_deref(), Some("#end"));
+        }
+        assert_eq!(row.screen_link(2), None);
+        let s = reader(r"$$\mathcal X = e^{i\pi}$$");
+        let mut p = Pager::new(&s, cfg);
+        let row = p.row(p.cursor);
+        assert!(row.graphic.is_none());
+        assert_eq!(row.width, 8);
+        assert_eq!(row.inset(), (cfg.width + 1 - 8) / 2);
+        let left = row.inset() as u16;
+        mouse(&mut p, Mouse::Down(Left), left + 1, 0);
+        mouse(&mut p, Mouse::Up(Left), left + 7, 0);
+        assert_eq!(s.read(None, false).unwrap()["text"], "𝒳 = e^{iπ}");
+    }
+
     #[test]
     fn unicode_formula_is_centered_as_one_grid_without_selecting_padding() {
         let s = reader(r"$$x = \frac{1}{x+1}$$");

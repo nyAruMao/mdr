@@ -28,3 +28,4 @@ unicode-width = "0.2"
 regex = "1"
 anyhow = "1"
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }

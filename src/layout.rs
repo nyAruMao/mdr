@@ -25,6 +25,7 @@ pub struct Config {
     pub cell: (u32, u32),
     pub images: bool,
     pub style: bool,
+    pub text_sizing: bool,
 }
 impl Config {
     pub const UNBOUNDED_WIDTH: usize = usize::MAX / 4;
@@ -74,6 +75,7 @@ const DECORATION: u16 = 512;
 #[derive(Default, Clone, PartialEq)]
 struct Style {
     attrs: u16,
+    math: math::Format,
     tone: crate::code::Tone,
     link: Option<Arc<str>>,
 }
@@ -179,7 +181,7 @@ impl Row {
             .flat_map(|r| r.text.graphemes(true).map(move |s| (s, &r.style)))
             .scan(0, |pos, (g, style)| {
                 let start = *pos;
-                *pos += g.width();
+                *pos += style.math.width(g);
                 Some((start, g, style))
             })
     }
@@ -207,7 +209,7 @@ impl Row {
             return g.link.clone().filter(|_| x < g.image.cols);
         }
         self.cells()
-            .find(|(n, c, _)| x >= *n && x < n + c.width())?
+            .find(|(n, c, s)| x >= *n && x < n + s.math.width(c))?
             .2
             .link
             .clone()
@@ -272,7 +274,17 @@ impl Row {
                 }
                 active = flags;
             }
-            out.push_str(g);
+            let size = match run.math {
+                math::Format::Super => "n=2:d=3",
+                math::Format::Sub => "n=2:d=3:v=1",
+                math::Format::Calligraphic => "w=2",
+                math::Format::Normal => "",
+            };
+            if style && !size.is_empty() {
+                write!(out, "\x1b]66;{size};{g}\x1b\\").unwrap();
+            } else {
+                out.push_str(g);
+            }
         }
         if active != 0 {
             out.push_str("\x1b[0m")
@@ -332,7 +344,7 @@ impl Lines {
         // joining soft rows must reconstruct the original selection.
         if self.current.width + text.len() > self.width() && text.contains(' ') {
             for word in text.split_word_bounds() {
-                let width = word.width();
+                let width = self.style.math.width(word);
                 let room = self.width().saturating_sub(self.current.width);
                 if width > room && word.bytes().all(|b| b == b' ') {
                     // A space after the final cell should not create a blank row.
@@ -361,7 +373,7 @@ impl Lines {
                 self.newline();
                 continue;
             }
-            let w = g.width();
+            let w = self.style.math.width(g);
             if self.current.width > 0 && self.current.width + w > self.width() {
                 self.newline();
                 self.current.soft = true;
@@ -432,34 +444,57 @@ impl Lines {
             self.newline();
         }
     }
+    fn math_line(&mut self, line: &math::Line) {
+        for (format, text) in &line.runs {
+            self.style.math = *format;
+            self.text(&clean(text));
+        }
+        self.style.math = math::Format::Normal;
+    }
+    fn inline_formula(&mut self, raw: &str) {
+        let Some(formula) = math::unicode(raw, None, self.cfg.text_sizing) else {
+            return self.text(&clean(raw));
+        };
+        let width = formula.width();
+        if width <= self.width() && self.current.width + width > self.width() {
+            self.newline();
+            self.current.soft = true;
+        }
+        for line in &formula.rows {
+            self.math_line(line);
+        }
+    }
     fn formula(&mut self, raw: &str) {
         self.flush();
         let bounds = self.graphic_bounds();
-        let rendered = math::unicode(raw, Some(bounds.cols));
-        let source = math::body(raw);
+        let rendered = math::unicode(raw, Some(bounds.cols), self.cfg.text_sizing);
         if self.cfg.images
-            && (rendered.is_none()
-                || source.matches("frac").count() + source.matches("\\sqrt").count() > 1)
-            && let Some(pic) = bounds.formula(source)
+            && rendered.as_ref().is_none_or(|f| f.prefer_graphic)
+            && let Some(pic) = bounds.formula(math::body(raw))
         {
             self.graphic(pic, clean(raw));
             return;
         }
         let old = self.style.attrs;
         self.style.attrs |= CYAN;
-        let rendered = rendered.as_deref().map(clean);
-        // Shift all rows together so fractions, matrices and limits keep
-        // the alignment established by the Unicode renderer.
+        // Shift the whole formula together so fractions, matrices and
+        // limits keep their internal alignment.
         let indent = rendered
-            .as_deref()
-            .and_then(|text| text.lines().map(UnicodeWidthStr::width).max())
-            .and_then(|cols| self.centered_indent(cols))
+            .as_ref()
+            .and_then(|f| self.centered_indent(f.width()))
             .unwrap_or_else(|| 2.min(self.width().saturating_sub(1)));
-        let text = rendered.unwrap_or_else(|| clean(raw));
-        for line in text.lines() {
-            self.current.indent = indent;
-            self.text(line);
-            self.newline();
+        if let Some(formula) = rendered {
+            for line in &formula.rows {
+                self.current.indent = indent;
+                self.math_line(line);
+                self.newline();
+            }
+        } else {
+            for line in clean(raw).lines() {
+                self.current.indent = indent;
+                self.text(line);
+                self.newline();
+            }
         }
         self.style.attrs = old;
     }
@@ -585,9 +620,7 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
                     lines.text(&clean(t))
                 } else {
                     lines.style.attrs |= CYAN;
-                    lines.text(&clean(
-                        &math::unicode(t, None).unwrap_or_else(|| t.to_string()),
-                    ))
+                    lines.inline_formula(t)
                 }
                 lines.style.attrs = old;
             }
@@ -619,6 +652,35 @@ impl Point {
         self
     }
 }
+// Carry the script through soft wraps. Include the grouping only when
+// the base was also selected, so selecting just the exponent still yields iπ.
+#[derive(Default)]
+struct SelectedScript {
+    kind: math::Format,
+    grouped: bool,
+}
+impl SelectedScript {
+    fn switch(&mut self, text: &mut String, next: math::Format) {
+        if self.kind == next {
+            return;
+        }
+        if self.grouped {
+            text.push('}');
+        }
+        self.kind = next;
+        self.grouped = matches!(next, math::Format::Super | math::Format::Sub)
+            && !text.is_empty()
+            && !text.ends_with(char::is_whitespace);
+        if self.grouped {
+            text.push_str(if next == math::Format::Super {
+                "^{"
+            } else {
+                "_{"
+            });
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Selection {
     pub a: Point,
@@ -686,6 +748,7 @@ impl Selection {
                 continue;
             }
             let mut text = String::new();
+            let mut script = SelectedScript::default();
             for (row, line) in rows.iter().enumerate() {
                 let p = Point {
                     block: i,
@@ -705,6 +768,9 @@ impl Selection {
                 {
                     continue;
                 }
+                if !line.soft || row > 0 && rows[row - 1].wrap_spaces > 0 {
+                    script.switch(&mut text, math::Format::Normal);
+                }
                 if !text.is_empty() {
                     if line.soft && row > 0 {
                         text.extend(std::iter::repeat_n(' ', rows[row - 1].wrap_spaces));
@@ -723,13 +789,15 @@ impl Selection {
                 if let Some(literal) = &line.literal {
                     text.push_str(literal)
                 } else {
-                    for (n, c, _) in line.content_cells() {
+                    for (n, c, style) in line.content_cells() {
                         if (lo..=hi).contains(&n) {
-                            text.push_str(c)
+                            script.switch(&mut text, style.math);
+                            text.push_str(c);
                         }
                     }
                 }
             }
+            script.switch(&mut text, math::Format::Normal);
             if !text.is_empty() {
                 first.get_or_insert(i);
                 last = i;

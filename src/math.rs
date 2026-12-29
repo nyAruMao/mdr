@@ -1,13 +1,13 @@
-//! Small terminal math boxes, with independent MathML and raster backends.
+//! Both views use math-core. Only complex display graphics need the raster engine.
+mod terminal;
 use latex_rust::{
     BoxContent, Color, Dim, MathBox, MathFont, MathStyle, PngOptions, layout_with_em_size_pt,
     parse, render_png,
 };
 use lru::LruCache;
 use math_core::{LatexToMathML, MathCoreConfig, MathDisplay};
-use regex::Regex;
-use std::sync::{LazyLock, Mutex};
-use unicode_width::UnicodeWidthStr;
+use std::sync::{Arc, LazyLock, Mutex};
+pub use terminal::{Format, Line};
 
 pub fn body(tex: &str) -> &str {
     let n = if tex.starts_with("$$") || tex.starts_with('\\') {
@@ -46,30 +46,70 @@ fn allowed(tex: &str) -> bool {
     .any(|cmd| tex.contains(cmd))
 }
 
-type MathCache = LruCache<(String, bool), String>;
-pub fn mathml(tex: &str, block: bool) -> Option<String> {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Target {
+    Browser,
+    Terminal { sizing: bool },
+}
+#[derive(Clone)]
+enum Output {
+    MathML(Arc<str>),
+    Unicode(Arc<terminal::Formula>),
+}
+type MathCache = LruCache<(String, bool, Target), Output>;
+
+pub fn mathml(tex: &str, block: bool) -> Option<Arc<str>> {
+    match convert(tex, block, Target::Browser)? {
+        Output::MathML(xml) => Some(xml),
+        _ => unreachable!(),
+    }
+}
+
+pub fn unicode(tex: &str, columns: Option<usize>, sizing: bool) -> Option<Arc<terminal::Formula>> {
+    let target = Target::Terminal { sizing };
+    match convert(tex, columns.is_some(), target)? {
+        Output::Unicode(grid) => columns.is_none_or(|w| grid.width() <= w).then_some(grid),
+        _ => unreachable!(),
+    }
+}
+
+// Cache the final representation for each view. Terminal grids have an
+// intrinsic width, so resizing only repeats the fit check above.
+fn convert(tex: &str, block: bool, target: Target) -> Option<Output> {
     static CACHE: LazyLock<Mutex<MathCache>> =
         LazyLock::new(|| Mutex::new(LruCache::new(128.try_into().unwrap())));
     let src = body(tex);
     if !allowed(src) {
         return None;
     }
-    let key = (src.to_owned(), block);
+    let key = (src.to_owned(), block, target);
     if let Some(s) = CACHE.lock().unwrap().get(&key) {
         return Some(s.clone());
     }
-    let config = MathCoreConfig {
-        ignore_unknown_commands: false,
-        annotation: false,
-        ..Default::default()
-    };
-    let conv = LatexToMathML::new(config, vec![]).ok()?;
+    // The terminal lays out accent marks itself. Let it parse wide accents
+    // whose stretching is unreliable in browsers, without changing the web view.
+    static ENGINES: LazyLock<[LatexToMathML; 2]> = LazyLock::new(|| {
+        [false, true].map(|allow_unreliable_rendering| {
+            let config = MathCoreConfig {
+                allow_unreliable_rendering,
+                ..Default::default()
+            };
+            LatexToMathML::new(config, vec![]).expect("no custom macros")
+        })
+    });
+    let conv = &ENGINES[usize::from(matches!(target, Target::Terminal { .. }))];
     let mode = if block {
         MathDisplay::Block
     } else {
         MathDisplay::Inline
     };
-    let rendered = conv.convert_with_local_state(src, mode).ok()?.mathml;
+    let xml = conv.convert_with_local_state(src, mode).ok()?.mathml;
+    let rendered = match target {
+        Target::Browser => Output::MathML(xml.into()),
+        Target::Terminal { sizing } => {
+            Output::Unicode(Arc::new(terminal::layout(xml, block, sizing)?))
+        }
+    };
     CACHE.lock().unwrap().put(key, rendered.clone());
     Some(rendered)
 }
@@ -162,482 +202,31 @@ fn separate_root_indices(root: &mut MathBox) {
     }
 }
 
-fn width(s: &str) -> usize {
-    s.width()
-}
-pub fn padded(s: &str, size: usize, align: pulldown_cmark::Alignment) -> String {
-    let n = size.saturating_sub(width(s));
-    let left = match align {
-        pulldown_cmark::Alignment::Center => n / 2,
-        pulldown_cmark::Alignment::Right => n,
-        _ => 0,
-    };
-    format!("{}{s}{}", " ".repeat(left), " ".repeat(n - left))
-}
-
-struct Grid {
-    rows: Vec<String>,
-    base: usize,
-}
-impl Grid {
-    fn line(s: &str) -> Self {
-        Self {
-            rows: vec![s.into()],
-            base: 0,
-        }
-    }
-    fn one(&self) -> Option<&str> {
-        (self.rows.len() == 1).then(|| self.rows[0].as_str())
-    }
-    fn width(&self) -> usize {
-        self.rows.iter().map(|s| width(s)).max().unwrap_or(0)
-    }
-    fn stacked(a: &str, b: &str, c: &str) -> Self {
-        let w = width(a).max(width(b)).max(width(c));
-        Self {
-            rows: [a, b, c]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .map(|s| padded(s, w, pulldown_cmark::Alignment::Center))
-                .collect(),
-            base: usize::from(!a.is_empty()),
-        }
-    }
-    fn join(&mut self, other: Self) -> Option<()> {
-        let gap = self.rows[self.base].ends_with('─') && other.rows[other.base].starts_with('─');
-        let pos = self.width() + usize::from(gap);
-        if pos + other.width() > 256 {
-            return None;
-        }
-        if self.base < other.base {
-            self.rows
-                .splice(0..0, vec![String::new(); other.base - self.base]);
-            self.base = other.base;
-        }
-        let start = self.base - other.base;
-        if start + other.rows.len() > 16 {
-            return None;
-        }
-        self.rows
-            .resize(self.rows.len().max(start + other.rows.len()), String::new());
-        for (row, value) in self.rows[start..].iter_mut().zip(other.rows) {
-            row.push_str(&" ".repeat(pos - width(row)));
-            row.push_str(&value);
-        }
-        Some(())
-    }
-}
-fn map_chars(text: &str, from: &str, to: &str) -> Option<String> {
-    text.chars()
-        .map(|c| to.chars().nth(from.chars().position(|a| a == c)?))
-        .collect()
-}
-fn script(mark: &str, arg: &str) -> String {
-    let mapped = if mark == "^" {
-        map_chars(
-            arg,
-            "0123456789+-=()abcdefghijklmnoprstuvwxyz",
-            "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ",
-        )
-    } else {
-        map_chars(
-            arg,
-            "0123456789+-=()aehijklmnoprstuvx",
-            "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ",
-        )
-    };
-    mapped.unwrap_or_else(|| format!("{mark}{{{arg}}}"))
-}
-struct Tokens<'a>(&'a [&'a str]);
-impl<'a> Tokens<'a> {
-    fn peek(&self) -> &'a str {
-        self.0.first().copied().unwrap_or("")
-    }
-    fn take(&mut self) -> Option<&'a str> {
-        let (t, rest) = self.0.split_first()?;
-        self.0 = rest;
-        Some(t)
-    }
-    fn argument(&mut self, depth: usize) -> Option<String> {
-        if self.peek().trim().is_empty() {
-            self.take()?;
-        }
-        let s = self.atom(false, depth + 1)?.one()?.trim().to_string();
-        (!s.is_empty()).then_some(s)
-    }
-    fn sequence(&mut self, block: bool, depth: usize, stops: &[&str]) -> Option<Grid> {
-        let mut result = Grid::line("");
-        while !self.0.is_empty() && !stops.contains(&self.peek()) {
-            let token = self.peek();
-            let mut base = self.atom(block, depth)?;
-            let mut scripts = Vec::new();
-            loop {
-                if self.peek().trim().is_empty() && matches!(self.0.get(1), Some(&"^" | &"_")) {
-                    self.take()?;
-                }
-                if !matches!(self.peek(), "^" | "_") {
-                    break;
-                }
-                let mark = self.take()?;
-                if scripts.iter().any(|(m, _)| *m == mark) || token.trim().is_empty() {
-                    return None;
-                }
-                scripts.push((mark, self.argument(depth)?));
-            }
-            if !scripts.is_empty() {
-                if block
-                    && matches!(
-                        token,
-                        r"\sum" | r"\int" | r"\lim" | r"\prod" | r"\bigcup" | r"\bigcap"
-                    )
-                {
-                    let get = |s| {
-                        scripts
-                            .iter()
-                            .find(|(m, _)| *m == s)
-                            .map_or("", |(_, v)| v.as_str())
-                    };
-                    base = Grid::stacked(get("^"), base.one()?, get("_"));
-                } else {
-                    let mut txt = base.one()?.to_owned();
-                    if txt.chars().count() > 1
-                        && matches!(token, "{" | r"\frac" | r"\dfrac" | r"\tfrac")
-                    {
-                        txt = format!("({txt})")
-                    }
-                    for (m, arg) in scripts {
-                        txt.push_str(&script(m, &arg));
-                    }
-                    base = Grid::line(&txt);
-                }
-            }
-            result.join(base)?;
-        }
-        Some(result)
-    }
-    fn atom(&mut self, block: bool, depth: usize) -> Option<Grid> {
-        if depth >= 32 {
-            return None;
-        }
-        let token = self.take()?;
-        match token {
-            "{" => {
-                let g = self.sequence(block, depth + 1, &["}"])?;
-                return (self.take()? == "}").then_some(g);
-            }
-            "}" | "^" | "_" | "&" | "$" | "%" | "#" | "\\" => return None,
-            _ if token.trim().is_empty() => return Some(Grid::line(" ")),
-            _ if !token.starts_with('\\') => return Some(Grid::line(token)),
-            _ => {}
-        }
-        let name = &token[1..];
-        let t = match name {
-            "left" | "right" => {
-                if self.peek() == "." {
-                    self.take()?;
-                }
-                String::new()
-            }
-            "frac" | "dfrac" | "tfrac" => {
-                let a = self.argument(depth)?;
-                let b = self.argument(depth)?;
-                if block {
-                    return Some(Grid::stacked(&a, &"─".repeat(width(&a).max(width(&b))), &b));
-                }
-                format!("({a})/({b})")
-            }
-            "sqrt" if self.peek() != "[" => format!("√({})", self.argument(depth)?),
-            "mathrm" | "mathbf" | "mathit" | "text" | "operatorname" => self.argument(depth)?,
-            "mathbb" => map_chars(&self.argument(depth)?, "RCNZQPH", "ℝℂℕℤℚℙℍ")?,
-            "begin" if block => return self.matrix(depth + 1),
-            "hat" | "bar" | "tilde" | "vec" | "dot" | "ddot" => {
-                let mut v = self.argument(depth)?;
-                if v.chars().count() != 1 {
-                    return None;
-                }
-                v.push(match name {
-                    "hat" => '\u{302}',
-                    "bar" => '\u{304}',
-                    "tilde" => '\u{303}',
-                    "vec" => '\u{20d7}',
-                    "dot" => '\u{307}',
-                    _ => '\u{308}',
-                });
-                v
-            }
-            _ => symbol(name)?.into(),
-        };
-        Some(Grid::line(&t))
-    }
-    fn matrix(&mut self, depth: usize) -> Option<Grid> {
-        use pulldown_cmark::Alignment::*;
-        let name = self.argument(depth)?;
-        let brackets = match name.as_str() {
-            "pmatrix" => "⎛⎞⎜⎟⎝⎠()",
-            "bmatrix" => "⎡⎤⎢⎥⎣⎦[]",
-            "vmatrix" => "││││││||",
-            "aligned" | "matrix" => "",
-            _ => return Option::None,
-        };
-        let mut rows = vec![Vec::new()];
-        loop {
-            let cell = self
-                .sequence(false, depth + 1, &["&", r"\\", r"\end"])?
-                .one()?
-                .trim()
-                .to_owned();
-            rows.last_mut()?.push(cell);
-            match self.take()? {
-                r"\end" => {
-                    if self.argument(depth)? != name {
-                        return Option::None;
-                    }
-                    break;
-                }
-                r"\\" if rows.len() < 16 => rows.push(vec![]),
-                "&" => {}
-                _ => return Option::None,
-            }
-        }
-        let mut sizes = vec![0; rows[0].len()];
-        for row in &rows {
-            if row.len() != sizes.len() {
-                return Option::None;
-            }
-            for (w, v) in sizes.iter_mut().zip(row) {
-                *w = (*w).max(width(v));
-            }
-        }
-        let aligned = name == "aligned";
-        let n = rows.len();
-        let mut out = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            let mut line = row
-                .iter()
-                .enumerate()
-                .map(|(j, v)| {
-                    padded(
-                        v,
-                        sizes[j],
-                        if !aligned {
-                            Center
-                        } else if j % 2 == 0 {
-                            Right
-                        } else {
-                            Left
-                        },
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(if aligned { " " } else { "  " });
-            if !brackets.is_empty() {
-                let idx = if n == 1 {
-                    6
-                } else if i == 0 {
-                    0
-                } else if i + 1 == n {
-                    4
-                } else {
-                    2
-                };
-                line = format!(
-                    "{} {line} {}",
-                    brackets.chars().nth(idx)?,
-                    brackets.chars().nth(idx + 1)?
-                );
-            }
-            out.push(line);
-        }
-        Some(Grid {
-            rows: out,
-            base: if aligned { 0 } else { n / 2 },
-        })
-    }
-}
-pub fn unicode(tex: &str, columns: Option<usize>) -> Option<String> {
-    static TOKEN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)\\(?:[a-zA-Z]+|.)|\s+|.").unwrap());
-    let src = body(tex);
-    if !allowed(src) {
-        return None;
-    }
-    let tokens = TOKEN.find_iter(src).map(|m| m.as_str()).collect::<Vec<_>>();
-    let grid = Tokens(&tokens).sequence(columns.is_some(), 0, &[])?;
-    if grid.width() == 0 || columns.is_some_and(|w| grid.width() > w) {
-        return None;
-    }
-    Some(
-        grid.rows
-            .iter()
-            .map(|s| s.trim_end())
-            .collect::<Vec<_>>()
-            .join("\n"),
-    )
-}
-fn symbol(name: &str) -> Option<&str> {
-    Some(match name {
-        "alpha" => "α",
-        "beta" => "β",
-        "gamma" => "γ",
-        "delta" => "δ",
-        "epsilon" => "ϵ",
-        "zeta" => "ζ",
-        "eta" => "η",
-        "theta" => "θ",
-        "iota" => "ι",
-        "kappa" => "κ",
-        "lambda" => "λ",
-        "mu" => "μ",
-        "nu" => "ν",
-        "xi" => "ξ",
-        "omicron" => "ο",
-        "pi" => "π",
-        "rho" => "ρ",
-        "sigma" => "σ",
-        "tau" => "τ",
-        "upsilon" => "υ",
-        "phi" => "ϕ",
-        "chi" => "χ",
-        "psi" => "ψ",
-        "omega" => "ω",
-        "Gamma" => "Γ",
-        "Delta" => "Δ",
-        "Theta" => "Θ",
-        "Lambda" => "Λ",
-        "Xi" => "Ξ",
-        "Pi" => "Π",
-        "Sigma" => "Σ",
-        "Upsilon" => "Υ",
-        "Phi" => "Φ",
-        "Psi" => "Ψ",
-        "Omega" => "Ω",
-        "varepsilon" => "ε",
-        "varphi" => "φ",
-        "vartheta" => "ϑ",
-        "ell" => "ℓ",
-        "cdot" => "·",
-        "times" => "×",
-        "div" => "÷",
-        "pm" => "±",
-        "mp" => "∓",
-        "circ" => "∘",
-        "le" => "≤",
-        "leq" => "≤",
-        "ge" => "≥",
-        "geq" => "≥",
-        "ne" => "≠",
-        "neq" => "≠",
-        "approx" => "≈",
-        "equiv" => "≡",
-        "sim" => "∼",
-        "propto" => "∝",
-        "infty" => "∞",
-        "to" => "→",
-        "rightarrow" => "→",
-        "leftarrow" => "←",
-        "mapsto" => "↦",
-        "Rightarrow" => "⇒",
-        "implies" => "⇒",
-        "Leftrightarrow" => "⇔",
-        "iff" => "⇔",
-        "forall" => "∀",
-        "exists" => "∃",
-        "neg" => "¬",
-        "land" => "∧",
-        "lor" => "∨",
-        "in" => "∈",
-        "notin" => "∉",
-        "subset" => "⊂",
-        "subseteq" => "⊆",
-        "supset" => "⊃",
-        "supseteq" => "⊇",
-        "cup" => "∪",
-        "cap" => "∩",
-        "emptyset" => "∅",
-        "setminus" => "∖",
-        "partial" => "∂",
-        "nabla" => "∇",
-        "sum" => "∑",
-        "int" => "∫",
-        "prod" => "∏",
-        "oint" => "∮",
-        "iint" => "∬",
-        "bigcup" => "⋃",
-        "bigcap" => "⋂",
-        "oplus" => "⊕",
-        "otimes" => "⊗",
-        "perp" => "⊥",
-        "parallel" => "∥",
-        "angle" => "∠",
-        "lceil" => "⌈",
-        "rceil" => "⌉",
-        "lfloor" => "⌊",
-        "rfloor" => "⌋",
-        "lbrace" => "{",
-        "rbrace" => "}",
-        "vert" => "|",
-        "Vert" => "‖",
-        "mid" => "∣",
-        "ldots" => "…",
-        "dots" => "…",
-        "cdots" => "⋯",
-        "vdots" => "⋮",
-        "ddots" => "⋱",
-        "langle" => "⟨",
-        "rangle" => "⟩",
-        "lVert" => "‖",
-        "rVert" => "‖",
-        "|" => "‖",
-        "quad" => "  ",
-        "qquad" => "    ",
-        "!" => "",
-        "," => " ",
-        ";" => " ",
-        ":" => " ",
-        "{" => "{",
-        "}" => "}",
-        "%" => "%",
-        "$" => "$",
-        "#" => "#",
-        "&" => "&",
-        "_" => "_",
-        " " => " ",
-        "sin" => "sin",
-        "cos" => "cos",
-        "tan" => "tan",
-        "cot" => "cot",
-        "arcsin" => "arcsin",
-        "arccos" => "arccos",
-        "arctan" => "arctan",
-        "log" => "log",
-        "ln" => "ln",
-        "exp" => "exp",
-        "lim" => "lim",
-        "max" => "max",
-        "min" => "min",
-        "sup" => "sup",
-        "inf" => "inf",
-        "det" => "det",
-        "gcd" => "gcd",
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn plain(tex: &str, columns: Option<usize>) -> Option<String> {
+        Some(
+            super::unicode(tex, columns, false)?
+                .rows
+                .iter()
+                .map(Line::plain)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
     #[test]
     fn simple() {
         assert_eq!(
-            unicode(r"$\alpha_i^2 \in \mathbb{R}$", None).unwrap(),
+            plain(r"$\alpha_i^2 \in \mathbb{R}$", None).unwrap(),
             "αᵢ² ∈ ℝ"
         );
-        let formula = unicode(r"$$\sum_{i=1}^n i = \frac{n(n+1)}{2}$$", Some(80)).unwrap();
+        let formula = plain(r"$$\sum_{i=1}^n i = \frac{n(n+1)}{2}$$", Some(80)).unwrap();
         assert!(formula.contains("──────"));
         assert!(formula.contains("i=1"));
         assert_eq!(formula.lines().count(), 3);
         assert!(
-            unicode(
+            plain(
                 r"$$\begin{bmatrix}1 & 22 \\ 333 & 4\end{bmatrix}$$",
                 Some(80)
             )
@@ -645,6 +234,32 @@ mod tests {
             .contains("⎣")
         );
     }
+    #[test]
+    fn cached_grids_distinguish_terminal_capabilities_and_recheck_width() {
+        let tex = r"$$\mathcal{Xyego}$$";
+        assert!(unicode(tex, Some(9), true).is_none());
+        let wide = unicode(tex, Some(10), true).unwrap();
+        assert_eq!(wide.width(), 10);
+        assert_eq!(wide.rows[0].plain(), "𝒳𝓎ℯℊℴ");
+        assert_eq!(unicode(tex, Some(5), false).unwrap().width(), 5);
+        assert!(unicode(tex, Some(9), true).is_none());
+        assert!(mathml(tex, true).unwrap().contains('\u{fe00}'));
+        let too_wide = ["$", &"x".repeat(257), "$"].concat();
+        assert!(unicode(&too_wide, None, true).is_none());
+    }
+
+    #[test]
+    fn compact_formulas_keep_scripts_and_nested_scripts_keep_grouping() {
+        let tex = r"$$\frac{e^{i\pi}}{\sqrt{X_\theta}}$$";
+        let grid = unicode(tex, Some(80), true).unwrap();
+        assert_eq!(grid.rows[0].runs[1], (Format::Super, "iπ".into()));
+        assert!(grid.rows[2].runs.contains(&(Format::Sub, "θ".into())));
+        let nested = unicode(r"$z^{e^{i\pi}}$", None, true).unwrap();
+        assert_eq!(nested.rows[0].plain(), "z^{e^{iπ}}");
+        assert!(unicode(r"$$\frac{}{}$$", Some(80), false).is_none());
+        assert!(unicode(r"$\widehat{ABC}$", None, true).is_none());
+    }
+
     #[test]
     fn complex() {
         for t in [
@@ -705,7 +320,7 @@ mod tests {
     #[test]
     fn malformed() {
         for s in [r"$\unknown{x}$", r"\(\frac{x}\)", r"$a^2^3$"] {
-            assert!(unicode(s, None).is_none());
+            assert!(plain(s, None).is_none());
             assert!(mathml(s, false).is_none(), "{s}");
         }
     }

@@ -55,6 +55,49 @@ fn inline() {
     assert_eq!(plain(r"$\frac{a+b}{2}$"), "(a+b)/(2)\n");
 }
 #[test]
+fn mathml_alphabets_and_operators_stay_text_without_a_terminal() {
+    let doc = r"输入 $\mathcal X$ 输出 $\mathcal{Y}$ 族 $\mathcal F$，$e^{i\pi} + 1 = 0$";
+    let text = "输入 𝒳 输出 𝒴 族 ℱ，e^{iπ} + 1 = 0\n";
+    assert_eq!(plain(doc), text);
+    assert_eq!(run(doc, &["--images", "kitty"]), text);
+    assert_eq!(
+        plain(
+            r"$\mathbb E$ $\mathfrak{g}$ $\mathbf{x}$ $\boldsymbol{\alpha}$ $\mathsf{X}$ $\mathscr{G}$"
+        ),
+        "𝔼 𝔤 𝐱 𝜶 𝖷 𝒢\n"
+    );
+    assert_eq!(
+        plain(
+            r"$\mathcal{F}_\theta \subseteq \mathbb{R}^d$ and $X_n\xrightarrow{\mathrm{a.s.}} X$"
+        ),
+        "ℱ_{θ} ⊆ ℝᵈ and Xₙ →^{a.s.} X\n"
+    );
+    assert_eq!(
+        plain(
+            r"$\sin x \to \cos\theta$ and $\operatorname{Var}(X)$, $\widetilde F \coloneqq \hat x$"
+        ),
+        "sin x → cos θ and Var(X), F\u{303} ≔ x\u{302}\n"
+    );
+    assert_eq!(
+        plain(r"\(\mathcal X\) and `$\mathcal X$`"),
+        "𝒳 and $\\mathcal X$\n"
+    );
+}
+#[test]
+fn scripted_fractions_and_numbered_equations_preserve_their_layout() {
+    assert_eq!(
+        plain(r"$$\left(\frac R\gamma\right)^2\tag{2.9}$$"),
+        "  ⎛ R ⎞²\n  ⎜ ─ ⎟   (2.9)\n  ⎝ γ ⎠\n"
+    );
+    assert_eq!(
+        run(
+            r"$$\mathcal F=\{P\mid P_\theta(Y\mid X)\}\tag{1.4}$$",
+            &["--images", "kitty"]
+        ),
+        "  ℱ = {P ∣ P_{θ}(Y ∣ X)}  (1.4)\n"
+    );
+}
+#[test]
 fn piped_display_math_has_no_centering_padding() {
     assert_eq!(plain(r"$$x^2$$"), "  x²\n");
     let image = run(r"$$\sqrt[3]{x}$$", &["--images", "kitty"]);

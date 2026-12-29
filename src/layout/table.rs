@@ -139,7 +139,7 @@ fn wrap<'a>(cell: &'a [Row], width: usize) -> Cow<'a, [Row]> {
         for run in &line.runs {
             // A link marker must never occupy a wrapped row of its own.
             if run.style.attrs & DECORATION != 0
-                && current.width + spaces + run.text.width() > width
+                && current.width + spaces + run.style.math.width(&run.text) > width
             {
                 continue;
             }
@@ -151,7 +151,8 @@ fn wrap<'a>(cell: &'a [Row], width: usize) -> Cow<'a, [Row]> {
                 }
                 // Delay spaces so wrapping does not leave an extra blank
                 // line or shift centered and right-aligned cells.
-                if current.width > 0 && current.width + spaces + word.width() > width {
+                if current.width > 0 && current.width + spaces + run.style.math.width(word) > width
+                {
                     lines.push(std::mem::take(&mut current));
                 }
                 // A gap inside a link shares its underline and hit target.
@@ -164,7 +165,7 @@ fn wrap<'a>(cell: &'a [Row], width: usize) -> Cow<'a, [Row]> {
                 pending.clear();
                 spaces = 0;
                 for g in word.graphemes(true) {
-                    let w = g.width();
+                    let w = run.style.math.width(g);
                     if current.width > 0 && current.width + w > width {
                         lines.push(std::mem::take(&mut current));
                     }
@@ -172,7 +173,7 @@ fn wrap<'a>(cell: &'a [Row], width: usize) -> Cow<'a, [Row]> {
                 }
             };
             // Prefer moving a whole formula, code span or link to the next line.
-            if run.style.attrs & (CYAN | DIM) != 0 && run.text.width() <= width {
+            if run.style.attrs & (CYAN | DIM) != 0 && run.style.math.width(&run.text) <= width {
                 put(&run.text);
             } else {
                 run.text.split_word_bounds().for_each(put);
@@ -223,11 +224,8 @@ fn draw_record<'a>(
                     if x < bold {
                         style.attrs |= BOLD;
                     }
-                    out.current.append(
-                        &run.text,
-                        run.text.graphemes(true).map(|s| s.width()).sum(),
-                        &style,
-                    );
+                    let width = run.text.graphemes(true).map(|s| style.math.width(s)).sum();
+                    out.current.append(&run.text, width, &style);
                 }
             }
             if x + 1 < columns.len() && space > left {
@@ -248,6 +246,9 @@ mod tests {
     };
 
     fn render_rows(text: &str, width: usize) -> Vec<Row> {
+        render_with_sizing(text, width, false)
+    }
+    fn render_with_sizing(text: &str, width: usize, text_sizing: bool) -> Vec<Row> {
         let doc = Session::new(
             Index::build(text.into(), 64),
             "table.md".into(),
@@ -260,6 +261,7 @@ mod tests {
             cell: (10, 20),
             images: false,
             style: true,
+            text_sizing,
         };
         layout::render(&doc, 0, cfg)
     }
@@ -336,6 +338,23 @@ mod tests {
             );
         }
         assert_eq!(first.screen_link(21), None);
+    }
+
+    #[test]
+    fn sized_math_preserves_cell_boundaries_and_link_targets() {
+        let table = "|a|b|\n|---|---|\n|[$\\mathcal{Xy}$](#test)|$e^{i\\pi}$|\n|c|d|";
+        for width in 8..=20 {
+            let rows = render_with_sizing(table, width, true);
+            let separator = |row: &Row| row.cells().find(|(_, g, _)| *g == "│").unwrap().0;
+            assert_eq!(rows.len(), 4);
+            assert!(rows.iter().all(|r| r.width <= width));
+            assert_eq!(separator(&rows[0]), separator(&rows[2]));
+            assert_eq!(separator(&rows[3]), separator(&rows[2]));
+            for x in 0..4 {
+                assert_eq!(rows[2].screen_link(x).as_deref(), Some("#test"));
+            }
+            assert_eq!(rows[2].screen_link(4), None);
+        }
     }
 
     #[test]

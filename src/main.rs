@@ -27,6 +27,10 @@ enum Images {
     Off,
 }
 
+fn kitty_terminal() -> bool {
+    env::var_os("KITTY_WINDOW_ID").is_some() || env::var("TERM").is_ok_and(|s| s == "xterm-kitty")
+}
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Args {
@@ -103,12 +107,7 @@ fn run() -> Result<()> {
     let images = match args.images {
         Images::Off => false,
         Images::Kitty => true,
-        Images::Auto => {
-            args.html
-                || tty
-                    && (env::var_os("KITTY_WINDOW_ID").is_some()
-                        || env::var("TERM").is_ok_and(|s| s == "xterm-kitty"))
-        }
+        Images::Auto => args.html || tty && kitty_terminal(),
     };
     let state = Arc::new(Session::new(
         Index::build(text, 64),

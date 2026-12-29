@@ -97,7 +97,7 @@ Full tables use tabs between cells and preserve TeX and explicit breaks in selec
 
 The reader loads the source and indexes top-level blocks, line offsets, headings, anchors, and reference definitions. Both views lay out blocks on demand. A single large table, list, or code block still loads as a unit. The opening document stays in memory alongside a cache of up to three linked documents.
 
-The terminal caches up to twice the viewport height plus four blocks. The browser loads the outline and first chunk, then fetches nearby chunks and replaces distant content with placeholders. Each chunk contains up to 64 blocks, splitting earlier near 16 KiB. Plain output processes the entire document. Caches for MathML and formula images hold 128 and 32 results, respectively. Selections and document caches are ephemeral.
+The terminal caches up to twice the viewport height plus four blocks. The browser loads the outline and first chunk, then fetches nearby chunks and replaces distant content with placeholders. Each chunk contains up to 64 blocks, splitting earlier near 16 KiB. Plain output processes the entire document. Unicode layouts and browser MathML share a 128-entry cache. A separate cache holds up to 32 formula images. Selections and document caches are ephemeral.
 
 ## Terminal keys
 
@@ -132,7 +132,13 @@ $$
 \sum_{k=1}^{n} k = \frac{n(n+1)}{2}
 $$
 
-Simple formulas use Unicode, including common Greek letters, fractions, sums and matrices. Complex display math can use transparent PNGs rendered by latex-rust with STIX Two Math. Layout stays at 10 pt while output resolution follows the terminal cell height. In cases, outer fractions use display style unless explicitly compact. Unsupported input falls back to text or source.
+Both views parse TeX with math-core. The terminal uses the MathML structure to lay out selectable Unicode text, following [Codex TUI](https://github.com/openai/codex/blob/main/codex-rs/tui/src/markdown_render/math/render.rs). Inline math always uses text. Display math can align fractions, limits and matrices across multiple rows. Math inside code stays literal.
+
+In full-screen Kitty, mdr checks for the [text sizing protocol](https://sw.kovidgoyal.net/kitty/text-sizing-protocol/). When available, it gives each script letter such as `\mathcal X` two columns without changing the surrounding text. It also raises or lowers scripts that lack a full Unicode equivalent, such as the `iπ` in `e^{i\pi}`. This works with `--images off`. Other terminals, plain output and `--no-style` use normal character widths and preserve grouping such as `e^{iπ}`.
+
+Reading the full example with `mdr --selection` returns `e^{iπ}`. Selecting just the exponent returns `iπ`. Add `--context` for the Markdown block containing the original TeX.
+
+Complex display math can use transparent PNGs rendered by latex-rust with STIX Two Math. Layout stays at 10 pt while output resolution follows the terminal cell height. In cases, outer fractions use display style unless explicitly compact. Unsupported input falls back to text or source.
 
 `--images auto` detects Kitty. `--images kitty` forces Kitty graphics. `--images off` uses placeholders and disables graphics. Local image paths resolve relative to the current file or the working directory for stdin. Remote images remain placeholders.
 

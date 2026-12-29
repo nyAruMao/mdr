@@ -26,11 +26,14 @@ def mouse(button, x, y, up=False):
 
 
 @contextmanager
-def reader(path, *args):
+def reader(path, *args, report_column=None):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 50, 500, 200))
     original = termios.tcgetattr(slave)
-    process = subprocess.Popen([BIN, path, *args], stdin=slave, stdout=slave, stderr=slave)
+    env = os.environ.copy()
+    env.pop("KITTY_WINDOW_ID", None)
+    env["TERM"] = "xterm-kitty" if report_column is not None else "xterm-256color"
+    process = subprocess.Popen([BIN, path, *args], stdin=slave, stdout=slave, stderr=slave, env=env)
     buf = bytearray()
 
     def frame(keys=b"", marker=b"\033[10;1H"):
@@ -38,9 +41,14 @@ def reader(path, *args):
         if keys:
             os.write(master, keys)
         deadline = time.monotonic()+4
+        reported = False
         while time.monotonic() < deadline:
             if select.select([master], [], [], 0.01)[0]:
                 buf.extend(os.read(master, 65536))
+                if not reported and b"\033[6n" in buf:
+                    assert report_column is not None
+                    os.write(master, f"\033[1;{report_column}R".encode())
+                    reported = True
             elif marker in buf:
                 break
             elif process.poll() is not None:
@@ -114,6 +122,39 @@ def check_formula_center(temp):
             assert min(left, right) > 0 and abs(left - right) <= 1
         frame(b"jjV")
         assert query("--selection")["text"] == formula
+
+
+def check_math_text(temp):
+    path = Path(temp) / "math-text.md"
+    source = r"前$\mathcal X$后 $e^{i\pi} + 1 = 0$ 和 $\mathcal F_{\theta}$"
+    path.write_text(source)
+    with reader(path, "--images", "off", report_column=5) as frame:
+        out = frame.first
+        assert out.count(b"\033[6n") == 1 and b"\033_G" not in out
+        assert "\033]66;w=2;𝒳\033\\".encode() in out
+        assert "\033]66;n=2:d=3;π\033\\".encode() in out
+        assert "\033]66;n=2:d=3:v=1;θ\033\\".encode() in out
+        assert b"^{" not in out and b"_{" not in out
+        # Both cells of the calligraphic letter have the same hit target.
+        frame(mouse(0, 3, 1) + mouse(32, 4, 1) + mouse(0, 4, 1, True))
+        assert query("--selection")["text"] == "𝒳"
+        frame(mouse(0, 4, 1) + mouse(32, 5, 1) + mouse(0, 5, 1, True))
+        assert query("--selection")["text"] == "𝒳后"
+        frame(mouse(0, 9, 1) + mouse(32, 10, 1) + mouse(0, 10, 1, True))
+        assert query("--selection")["text"] == "iπ"
+        frame(b"\033")
+        frame(b"ggV")
+        selected = query("--selection", "--context")
+        assert selected["text"] == "前𝒳后 e^{iπ} + 1 = 0 和 ℱ_{θ}", selected
+        assert selected["markdown"] == source
+    for column in (None, 1, 3):
+        with reader(path, "--images", "kitty", report_column=column) as frame:
+            # Plain PTY, Kitty without the extension, and width-only support.
+            out = frame.first.split(b"\033[6n")[-1]
+            assert b"\033]66;" not in out and b"\033_G" not in out
+            assert "e^{iπ} + 1 = 0".encode() in out and "𝒳".encode() in out
+    with reader(path, "--no-style", report_column=5) as frame:
+        assert b"\033]66;" not in frame.first and b"\033[6n" not in frame.first
 
 
 def check(temp):
@@ -232,5 +273,6 @@ if __name__ == "__main__":
         os.environ["XDG_RUNTIME_DIR"] = temp
         check_image_scroll(temp)
         check_formula_center(temp)
+        check_math_text(temp)
         check(temp)
     print("Terminal mouse, selection, graphics and restore checks passed.")
