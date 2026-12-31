@@ -28,7 +28,7 @@ def mouse(button, x, y, up=False):
 
 
 @contextmanager
-def reader(path, *args, report_column=None, state=None):
+def reader(path, *args, report_column=None, state=None, hangup=False):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 50, 500, 200))
     original = termios.tcgetattr(slave)
@@ -66,6 +66,11 @@ def reader(path, *args, report_column=None, state=None):
         assert (b"\033[?1006h" in first) == ("--no-mouse" not in args)
         frame.first = first
         yield frame
+        if hangup:
+            os.close(master)
+            master = None
+            assert process.wait(timeout=3) == 0
+            return
         last = frame(b"q", b"\033[?1049l")
         assert b"\033[?25h" in last
         assert (b"\033[?1006l" in last) == ("--no-mouse" not in args)
@@ -75,7 +80,8 @@ def reader(path, *args, report_column=None, state=None):
         if process.poll() is None:
             process.kill()
             process.wait()
-        os.close(master)
+        if master is not None:
+            os.close(master)
         os.close(slave)
         isolated.cleanup()
 

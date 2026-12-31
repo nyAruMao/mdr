@@ -289,6 +289,10 @@ impl Index {
         }
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
     fn byte(&self, line: usize) -> usize {
         self.lines.get(line).copied().unwrap_or(self.text.len())
     }

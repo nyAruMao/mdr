@@ -44,6 +44,10 @@ struct Args {
     /// Open a local HTML reader
     #[arg(long, group = "mode")]
     html: bool,
+    // Internal handoff from O. Stdin carries the indexed file's source,
+    // while the file argument supplies its canonical identity for progress.
+    #[arg(long, hide = true, requires = "no_open")]
+    browser_root: Option<PathBuf>,
     /// Monitor selections for this document in a separate terminal
     #[arg(long, conflicts_with_all=["sessions","selection","plain","no_open"])]
     watch: bool,
@@ -99,7 +103,16 @@ fn run() -> Result<()> {
             return tty::finish(preview::watch(&path.canonicalize()?, None));
         }
     }
-    let (path, base, text) = if stdin {
+    let detached = args.browser_root.is_some();
+    let (path, root, text) = if let Some(root) = args.browser_root {
+        anyhow::ensure!(
+            root.is_absolute() && path.starts_with(&root),
+            "Invalid browser root"
+        );
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        (path, root, text)
+    } else if stdin {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;
         (path, env::current_dir()?, text)
@@ -120,7 +133,7 @@ fn run() -> Result<()> {
     let mut state = Session::new(
         Index::build(text, 64),
         path,
-        base,
+        root,
         if args.html { "html" } else { "terminal" },
     );
     let mut cfg = pager::measure(output_tty && !args.no_style, images);
@@ -150,7 +163,8 @@ fn run() -> Result<()> {
         ));
     }
 
-    let url = web::start(state.clone(), images)?;
+    let tabs = detached.then(|| Arc::new(web::Tabs::new()));
+    let url = web::start(state.clone(), images, tabs.clone())?;
     if !args.watch {
         writeln!(io::stdout(), "{url}")?;
         io::stdout().flush()?;
@@ -166,6 +180,7 @@ fn run() -> Result<()> {
     // A PTY is not necessarily our controlling terminal, so closing the
     // window need not send SIGHUP. Leave headless and piped services alone.
     while !STOP.load(Ordering::Relaxed)
+        && tabs.as_ref().is_none_or(|tabs| !tabs.expired())
         && (!input_tty || io::stdin().is_terminal())
         && (!output_tty || io::stdout().is_terminal())
     {

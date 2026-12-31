@@ -632,7 +632,7 @@ impl Pager {
         }
     }
 
-    fn draw(&mut self, moved: bool) -> io::Result<()> {
+    fn draw(&mut self, movement_us: Option<u64>) -> io::Result<()> {
         let id = self.sync();
         let side = self.sidebar_width();
         let sel = if side == 0 { self.selection() } else { None };
@@ -734,7 +734,11 @@ impl Pager {
             let cursor = self.cursor;
             // Record confirmed reading motions only. Delay both the logical
             // offset calculation and disk I/O while moving through a block.
-            if moved && self.anchor.is_none() && self.drag.is_none() && self.s.progress.is_some() {
+            if let Some(changed_us) = movement_us
+                && self.anchor.is_none()
+                && self.drag.is_none()
+                && self.s.progress.is_some()
+            {
                 let due = self
                     .pending_position
                     .as_ref()
@@ -742,7 +746,7 @@ impl Pager {
                 self.pending_position = Some(PendingPosition {
                     cursor,
                     screen_row: y,
-                    changed_us: progress::now_us(),
+                    changed_us,
                     due,
                 });
             }
@@ -771,7 +775,7 @@ pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::
     cfg.text_sizing = screen.text_sizing;
     let mut pager = Pager::new(s, cfg);
     pager.resume();
-    let result = read_loop(&mut pager, s, &screen, html_images);
+    let result = read_loop(&mut pager, &screen, html_images);
     // A hangup can interrupt a read or a draw between periodic saves.
     pager.flush_progress();
     s.update(None, None);
@@ -779,10 +783,10 @@ pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::
     result
 }
 
-fn read_loop(pager: &mut Pager, s: &Session, screen: &Screen, html_images: bool) -> io::Result<()> {
+fn read_loop(pager: &mut Pager, screen: &Screen, html_images: bool) -> io::Result<()> {
     let cfg = pager.cfg;
-    let mut browser = None;
-    pager.draw(false)?;
+    let mut browser = web::Launcher::default();
+    pager.draw(None)?;
     while !STOP.load(Ordering::Relaxed) {
         if pager
             .pending_position
@@ -790,11 +794,13 @@ fn read_loop(pager: &mut Pager, s: &Session, screen: &Screen, html_images: bool)
             .is_some_and(|p| Instant::now() >= p.due)
             && pager.flush_progress()
         {
-            pager.draw(false)?;
+            pager.draw(None)?;
         }
         let Some(event) = screen.poll()? else {
             continue;
         };
+        // Timestamp the interaction before layout or link I/O can delay it.
+        let event_us = progress::now_us();
         let before = (pager.s.number, pager.cursor, pager.top);
         let selecting = pager.anchor.is_some();
         let mut clicked = false;
@@ -807,14 +813,7 @@ fn read_loop(pager: &mut Pager, s: &Session, screen: &Screen, html_images: bool)
                     } else {
                         pager.cursor.block
                     };
-                    let result = (|| -> anyhow::Result<()> {
-                        if browser.is_none() {
-                            browser = Some(web::Companion::start(s, html_images)?);
-                        }
-                        browser.as_ref().unwrap().open(pager.s.number, block)?;
-                        Ok(())
-                    })();
-                    pager.message = match result {
+                    pager.message = match browser.open(&pager.s, block, html_images) {
                         Ok(()) => format!("Opening HTML at block {}", block + 1),
                         Err(e) => format!("HTML: {e}"),
                     };
@@ -832,13 +831,13 @@ fn read_loop(pager: &mut Pager, s: &Session, screen: &Screen, html_images: bool)
                     text_sizing: cfg.text_sizing,
                     ..measure(cfg.style, cfg.images)
                 });
-                pager.draw(false)?;
+                pager.draw(None)?;
                 continue;
             }
             _ => continue,
         }
         let moved = !selecting && (clicked || before != (pager.s.number, pager.cursor, pager.top));
-        pager.draw(moved)?;
+        pager.draw(moved.then_some(event_us))?;
     }
     Ok(())
 }

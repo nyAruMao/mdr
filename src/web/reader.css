@@ -16,7 +16,7 @@
 body { background: var(--bg); color: var(--ink); margin: 0 }
 button { cursor: pointer; background: none; border: 0; color: inherit; font: inherit;
   display: inline-flex; align-items: center; gap: 7px; border-radius: 7px; padding: 7px 10px }
-button:hover, button[aria-expanded=true] { background: var(--wash); color: var(--accent) }
+button:hover, #toggle-outline[aria-expanded=true] { background: var(--wash); color: var(--accent) }
 svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; width: 19px; height: 19px }
 header, footer, nav { user-select: none }
 header, footer { position: fixed; inset-inline: 0; display: flex; align-items: center;
@@ -39,9 +39,15 @@ nav { position: sticky; top: calc(var(--bar) + 48px); align-self: start;
   max-height: calc(100vh - 180px); overflow: auto; font-size: 14px }
 nav h2 { font-size: 14px; margin: 0; font-weight: 650; letter-spacing: .06em }
 nav h2 { padding: 6px 14px 15px }
-#outline button { text-align: left; display: block; width: 100%; color: var(--muted);
-  padding: 9px 14px; overflow-wrap: anywhere }
-#outline .sub { padding-left: 26px }
+#outline [data-id] { text-align: left; display: block; width: 100%; color: var(--muted);
+  padding: 9px 8px 9px 26px; overflow-wrap: anywhere }
+#outline .branch { position: relative }
+#outline .branch > div { margin-left: 12px }
+#outline .fold { position: absolute; top: 3px; left: 1px; width: 24px; height: 33px;
+  padding: 0; justify-content: center; color: var(--accent) }
+#outline .fold::before { content: ""; width: 6px; height: 6px; border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg) }
+#outline .fold[aria-expanded=true]::before { transform: translateY(-2px) rotate(45deg) }
 #outline button.current { color: var(--accent); background: var(--wash); font-weight: 600 }
 /* A CJK face can give the apostrophe in “it’s” a full em when Georgia is absent. */
 article { min-width: 0; outline: none;
@@ -165,12 +171,19 @@ kbd { font-size: 12px; padding: 2px 6px; color: var(--ink) }
 #tools strong, output { color: var(--accent) }
 @media (max-width: 850px) {
   main { display: block; margin: auto; max-width: 760px; padding: 96px 7vw 72px }
-  nav, #hint span { display: none }
+  #hint span { display: none }
+  nav { position: fixed; z-index: 3; top: calc(var(--bar) + 8px); left: 12px;
+    width: min(320px, 100vw - 24px); max-height: calc(100dvh - var(--bar) - 76px);
+    padding: 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 10px;
+    box-shadow: 0 8px 28px #0002; overscroll-behavior: contain }
   article { font-size: 17px; padding-bottom: 12vh }
   header { gap: 4px }
   .filename { padding-left: 12px }
 }
 @media (max-width: 520px) {
+  header { padding-inline: 10px }
+  .brand { display: none }
+  .filename { border: 0; padding: 0; margin-left: 4px }
   footer { padding-inline: 10px }
   #tools { gap: 4px }
   #tools strong, #cancel kbd { display: none }

@@ -1,4 +1,5 @@
 //! Only the embedded frontend and this document's chunks are reachable.
+mod launcher;
 use crate::{
     STOP,
     code::{self, Tone},
@@ -9,6 +10,7 @@ use crate::{
     session::{self, Session, Span},
 };
 use anyhow::Result;
+pub use launcher::{Launcher, Tabs};
 use pulldown_cmark::{CowStr, Event, Tag, TagEnd, html};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -192,7 +194,12 @@ fn fragment(state: &Session, images: bool, chunk: usize) -> String {
     }
     out
 }
-fn page(state: &Session, images: bool) -> String {
+fn page(state: &Session, images: bool, detached: bool) -> String {
+    let tab = match (detached, state.number) {
+        (false, _) => "",
+        (true, 0) => "tab",
+        (true, _) => "../../tab",
+    };
     let doc = &state.doc;
     let mut outline = String::new();
     let names = doc
@@ -201,10 +208,9 @@ fn page(state: &Session, images: bool) -> String {
         .map(|(k, v)| (*v, k))
         .collect::<std::collections::HashMap<_, _>>();
     for (i, tag, name) in &doc.headings {
-        let class = if tag == "h1" { "" } else { "sub" };
         write!(
             outline,
-            "<button data-id=\"{i}\" data-anchor=\"{}\" class=\"{class}\">{}</button>",
+            "<button data-id=\"{i}\" data-anchor=\"{}\" data-level=\"{tag}\">{}</button>",
             esc(names[i]),
             esc(name)
         )
@@ -233,6 +239,7 @@ fn page(state: &Session, images: bool) -> String {
         .replace("{{title}}", &title)
         + &outline
         + &nav
+            .replace("{{tab}}", tab)
             .replace("{{images}}", if images { "on" } else { "off" })
             .replace(
                 "{{progress}}",
@@ -331,6 +338,7 @@ struct Reader {
     host: String,
     prefix: String,
     initial: OnceLock<String>,
+    tabs: Option<Arc<Tabs>>,
     images: bool,
 }
 impl Reader {
@@ -347,6 +355,12 @@ impl Reader {
         };
         if header("Host") != self.host {
             return fail(req, 404);
+        }
+        if req.method() == &Method::Get
+            && path == "tab"
+            && let Some(tabs) = &self.tabs
+        {
+            return tabs.connect(req);
         }
         let child;
         let (state, path) = if let Some(rest) = path.strip_prefix("doc/") {
@@ -452,10 +466,10 @@ impl Reader {
                 // never on the terminal's input loop.
                 let html = if state.number == 0 {
                     self.initial
-                        .get_or_init(|| page(state, self.images))
+                        .get_or_init(|| page(state, self.images, self.tabs.is_some()))
                         .clone()
                 } else {
-                    page(state, self.images)
+                    page(state, self.images, self.tabs.is_some())
                 };
                 (HTML, html)
             }
@@ -505,15 +519,15 @@ impl Reader {
     }
 }
 
-// The foreground pager, monitor or CLI owns the service lifetime. HTTP
-// workers must not hold the process open on a half-written request.
-pub fn start(state: Arc<Session>, images: bool) -> Result<String> {
+// HTTP workers must not hold the process open on a half-written request.
+pub fn start(state: Arc<Session>, images: bool, tabs: Option<Arc<Tabs>>) -> Result<String> {
     let server = Arc::new(Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?);
     let host = server.server_addr().to_string();
     let prefix = format!("/{}/", session::random(24));
     let url = format!("http://{host}{prefix}");
     let reader = Arc::new(Reader {
         initial: OnceLock::new(),
+        tabs,
         state,
         host,
         prefix,
@@ -553,38 +567,6 @@ pub(crate) fn open_browser(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-// Keep a single browser session per pager. Share the immutable document
-// snapshot but never let a browser selection overwrite a terminal one.
-pub struct Companion {
-    url: String,
-    _socket: session::Publisher,
-}
-
-impl Companion {
-    pub fn start(source: &Session, images: bool) -> Result<Self> {
-        let state = Arc::new(Session::view(
-            source.library.clone(),
-            "html",
-            source.progress.clone(),
-        ));
-        let socket = session::publish(&state)?;
-        let url = start(state, images)?;
-        Ok(Self {
-            url,
-            _socket: socket,
-        })
-    }
-
-    pub fn open(&self, number: usize, block: usize) -> std::io::Result<()> {
-        let file = if number == 0 {
-            String::new()
-        } else {
-            format!("doc/{number}/")
-        };
-        open_browser(&format!("{}{file}?block={block}", self.url))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,7 +581,7 @@ mod tests {
     #[test]
     fn chunks() {
         let s = sample("# One\n\nparagraph\n\n# Two\n\n$x_1$\n\nlast");
-        let initial = page(&s, false);
+        let initial = page(&s, false, false);
         assert!(initial.contains(">Two</button>"));
         assert!(!initial.contains("<math"));
         assert!(!initial.contains(">last<"));
@@ -639,7 +621,7 @@ mod tests {
         let s = sample(&format!("# Box<T>\n\n{image}"));
         assert_eq!(s.doc.resolve("#box"), Some(0));
         assert_eq!(s.doc.literal(1), image);
-        assert!(page(&s, true).contains(">Box&lt;T&gt;</button>"));
+        assert!(page(&s, true, false).contains(">Box&lt;T&gt;</button>"));
         let body = fragment(&s, true, 0);
         assert!(body.contains(r#"alt="std::shared_ptr&lt;T&gt;""#));
         assert!(!body.contains("<T>"));

@@ -73,7 +73,13 @@ impl Screen {
     }
 
     pub fn poll(&self) -> io::Result<Option<Event>> {
-        let event = receive(&self.events)?;
+        let event = receive(&self.events);
+        // A PTY can disappear before Crossterm first opens the input device.
+        // It then returns a generic initialization error instead of EOF.
+        if event.is_err() && !io::stdin().is_terminal() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let event = event?;
         // The two sides may be separate PTYs. Losing only the output side
         // won't wake a blocked input reader.
         if event.is_none() && !io::stdout().is_terminal() {

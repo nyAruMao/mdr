@@ -34,7 +34,9 @@ echo 'Inline math $x_i^2$' | mdr -
 
 The preview starts at the cursor. Moving through the outline with `j/k`, arrows, the wheel, paging keys or `gg/G` previews the start of a chapter. Click a heading or press Enter to jump. Esc, `q` or `t` returns to the original location and selection. Narrow windows show the outline alone.
 
-Press `O` to open the current passage or preview in your browser. Both views use the same document snapshot and keep separate [selections](selections.en.md). Pressing `O` again reuses the server. Quitting the terminal stops it.
+Press `O` to open the current passage or outline preview in a separate browser reader. It keeps a snapshot of the file and its own [selection](selections.en.md). You can switch books or quit the terminal and keep reading in the browser.
+
+Pressing `O` again on the same document reuses the running browser reader. It shuts down about six seconds after the last tab closes, allowing time to refresh the page.
 
 ### Mouse
 
@@ -42,9 +44,11 @@ Full-screen mode uses SGR mouse reporting. Scroll the wheel to move three lines 
 
 ## Browser
 
-Run `mdr demo.md --html` for an independent browser session. The server listens on a temporary port on `127.0.0.1`. Add `--no-open` to print the URL without launching a browser. Keep the process running while you read. Press Ctrl-C in the terminal to stop it.
+Run `mdr demo.md --html` to manage the browser server from the command line. The server listens on a temporary port on `127.0.0.1`. Add `--no-open` to print the URL without launching a browser. Keep the process running while you read. Press Ctrl-C in the terminal to stop it.
 
-Use the outline to jump to a heading and the browser's Back and Forward controls to revisit a passage. Press `gg` or `G` to jump to the beginning or end. Browser search covers only the parts currently loaded. Use `ggVG` and Ctrl-C to copy the entire document.
+The outline starts closed. Press `t` or click the sidebar button at the top left to toggle it. Click an arrow to fold or expand a section, or a heading to jump to it. On narrow screens, selecting a heading or pressing Esc closes the outline.
+
+Use the browser's Back and Forward controls to revisit a passage. Press `gg` or `G` to jump to the beginning or end. Browser search covers only the parts currently loaded. Use `ggVG` and Ctrl-C to copy the entire document.
 
 ## Links
 
@@ -58,7 +62,9 @@ Headings can use explicit IDs such as `## Equations {#formulas}`. Otherwise the 
 
 Run `mdr --no-progress book.md` or `mdr --html --no-progress book.md` to start at the beginning and leave your saved position alone. Standard input and plain output always bypass progress.
 
-Both views share the last reading position for each file. Movements are saved at most twice per second, with a final save on terminal exit, file changes or leaving the page. Opening a file, previewing a chapter or extending a selection leaves the saved position alone. Explicit anchors, history navigation and the block requested by `O` take precedence.
+The terminal and browser share one reading position per file. The most recent reading movement wins, even if another window saves later. Each window stays at its own position until you reopen the file.
+
+Each reader saves at most twice per second and flushes pending changes when you switch files, leave the page or quit. Opening a file, previewing a chapter or extending a selection leaves the saved position alone. Explicit anchors, history navigation and the block requested by `O` take precedence.
 
 The reader tracks a block and an offset within it. It uses fingerprints of the passage, its neighbors and heading to find the passage again after edits. The terminal also remembers the logical line, column and cursor row on screen. Resuming across views or after edits is approximate. Renaming or moving a file starts a new record because the key comes from its canonical path.
 

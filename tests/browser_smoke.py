@@ -2,7 +2,7 @@
 
 from base64 import b64encode
 import os
-from time import monotonic
+from time import monotonic, sleep
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -60,12 +60,14 @@ def check_terminal_launch(browser):
                 urls = opened.read_text().splitlines()
                 if len(urls) > index:
                     return urls[index]
-            page.wait_for_timeout(20)
+            sleep(0.02)
         raise AssertionError("browser opener was not called")
 
     page = browser.new_page()
     page.set_default_timeout(3000)
-    with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), terminal_smoke.reader(doc) as frame:
+    state = root / "launch-state"
+    env = dict(PATH=f"{root}:{os.environ['PATH']}")
+    with patch.dict(os.environ, **env), terminal_smoke.reader(doc, state=state) as frame:
         terminal = json.loads(subprocess.check_output([BIN, "--sessions"]))
         assert len(terminal) == 1
         sid = terminal[0]["session_id"]
@@ -75,6 +77,13 @@ def check_terminal_launch(browser):
         frame(b"O")
         first = url(0)
         assert first.endswith("?block=131")
+        # Multiple sessions require an ID even with only one live selection.
+        sessions = terminal_smoke.query("--sessions")
+        assert len(sessions) == 2 and sum(bool(s["selection_id"]) for s in sessions) == 1
+        ambiguous = subprocess.run([BIN, "--selection"], capture_output=True, text=True)
+        assert ambiguous.returncode == 1 and not ambiguous.stdout
+        assert "Multiple readers open" in ambiguous.stderr
+        assert read_selection(sid)["text"] == "b"
         page.goto(first)
         page.locator('.block.active[data-id="131"]').wait_for()
         page.keyboard.press("V")
@@ -85,26 +94,89 @@ def check_terminal_launch(browser):
         frame(b"tO")
         assert url(1) == first.split("?")[0] + "?block=1"
         assert len(json.loads(subprocess.check_output([BIN, "--sessions"]))) == 2
+        second = browser.new_page()
+        second.goto(url(1))
+        second.locator('.block.active[data-id="1"]').wait_for()
+        page.close()
+        page = second
+        page.reload()
+        page.evaluate("() => keyQueue")
+        # Save a newer browser movement before the terminal flushes on exit.
+        frame(b"\033jj")
+        page.keyboard.press("G")
+        page.locator('.block.active[data-id="132"]').wait_for()
+        page.evaluate("() => flushPosition()")
+    [record] = (state / "mdr/progress").glob("*.json")
+    assert json.loads(record.read_bytes())["location"]["block"] == 132
+    assert page.request.get(first.split("?")[0] + "chunk/1").ok
+    page.keyboard.press("V")
+    page.wait_for_selector("#identifier.live")
+    assert read_selection(web)["text"] == "last"
+
+    # A late pagehide from the browser must also lose to newer terminal input.
+    page.keyboard.press("Escape")
+    page.keyboard.press("g")
+    page.keyboard.press("g")
+    page.locator('.block.active[data-id="0"]').wait_for()
+    with terminal_smoke.reader(doc, state=state) as frame:
+        frame(b"ggjj")
+    page.evaluate("() => flushPosition()")
+    assert json.loads(record.read_bytes())["location"]["block"] == 1
+
+    # O on a linked document must keep its own snapshot and library boundary.
+    nested = root / "nested"
+    nested.mkdir()
+    linked = nested / "other.md"
+    linked.write_text("[back](../launch.md)\n\n" + "original\n\n" * 150)
+    doc.write_text("[other](nested/other.md)")
+    with patch.dict(os.environ, **env), terminal_smoke.reader(
+            doc, "--no-progress", "--images", "off", hangup=True) as frame:
+        frame(b"\r")
+        linked.write_text("edited")
+        frame(b"O")
+        other = url(2)
+        assert other.split("?")[0] != first.split("?")[0]
+        tab = browser.new_page()
+        tab.goto(other)
+        assert tab.locator("article").get_attribute("data-progress") == "off"
+        assert tab.locator("article").get_attribute("data-images") == "off"
+        assert "original" in tab.request.get(other.split("?")[0] + "chunk/1").text()
+        frame(b"\x0f")
+    tab.reload()
+    assert tab.locator(".filename").inner_text() == linked.name
+    tab.locator("a[data-file]").click()
+    tab.wait_for_url("**/doc/*/")
+    assert tab.locator(".filename").inner_text() == doc.name
+    # Stay idle longer than the shutdown grace period on a linked page.
+    page.wait_for_timeout(8000)
+    assert page.request.get(first.split("?")[0] + "chunk/2").ok
+    assert tab.request.get(tab.url + "chunk/0").ok
+    page.close()
+    tab.close()
+    deadline = monotonic() + 12
+    while terminal_smoke.query("--sessions"):
+        assert monotonic() < deadline, "detached reader outlived its last tab"
+        sleep(0.1)
+
     # Exercise real mouse and keyboard input without contacting external sites.
     sample = (ROOT / "demo.md").read_text().splitlines()
     doc.write_text("See " + next(line for line in sample if line.startswith("[CommonMark"))
                    + "\n\n[local](file:///tmp/unavailable)")
     mouse = terminal_smoke.mouse
-    with patch.dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"), terminal_smoke.reader(doc) as frame:
+    with patch.dict(os.environ, **env), terminal_smoke.reader(doc) as frame:
         frame(b"\r")  # Enter on "See" must not launch the first external link.
         frame(mouse(0, 5, 1) + mouse(32, 14, 1) + mouse(0, 14, 1, True))
         assert read_selection()["text"] == "CommonMark"
         frame(b"\033")
         frame(mouse(0, 6, 1) + mouse(0, 6, 1, True))
-        assert url(2) == "https://spec.commonmark.org/"
-        frame(b"\r")
         assert url(3) == "https://spec.commonmark.org/"
+        frame(b"\r")
+        assert url(4) == "https://spec.commonmark.org/"
         frame(b"\t\t\r")
-        assert url(4) == "https://sw.kovidgoyal.net/kitty/graphics-protocol/"
+        assert url(5) == "https://sw.kovidgoyal.net/kitty/graphics-protocol/"
         frame(mouse(0, 1, 3) + mouse(0, 1, 3, True))
         frame(b"\r")
-    page.close()
-    assert len(opened.read_text().splitlines()) == 5
+    assert len(opened.read_text().splitlines()) == 6
     assert not json.loads(subprocess.check_output([BIN, "--sessions"]))
 
 
@@ -269,7 +341,8 @@ def check_outline(browser):
             requests = []
             page.on("request", lambda req: requests.append(req.url))
             page.goto(url)
-            buttons = page.locator("#outline button")
+            page.keyboard.press("t")
+            buttons = page.locator("#outline button[data-id]")
             labels = ["Intro", "波形图", formula]
             assert buttons.all_text_contents() == labels
             assert url + "STIXTwoMath.otf" not in requests
@@ -285,6 +358,65 @@ def check_outline(browser):
             page.close()
 
 
+def check_collapsible_outline(browser):
+    root = Path(os.environ["XDG_RUNTIME_DIR"])
+    doc = root / "outline.md"
+    state = root / "outline-state"
+    paragraph = "A passage that wraps when the sidebar opens. " * 10
+    doc.write_text("# Intro\n\n### Section\n\n#### Detail\n\n" +
+                   (paragraph + "\n\n") * 80 + "# End")
+    with reader(doc, state=state) as (url, _):
+        page = browser.new_page(viewport={"width": 960, "height": 720})
+        page.set_default_timeout(4000)
+        page.goto(url + "?block=42")
+        page.evaluate("() => keyQueue")
+        toggle, toc = page.locator("#toggle-outline"), page.locator("#toc")
+        assert not toc.is_visible() and toggle.get_attribute("aria-expanded") == "false"
+        toggle.click()
+        assert toc.is_visible() and toggle.get_attribute("aria-expanded") == "true"
+        active = page.locator(".block.active")
+        before = active.bounding_box()
+        toggle.click()
+        assert not toc.is_visible() and toggle.get_attribute("aria-expanded") == "false"
+        after = active.bounding_box()
+        assert after["width"] > before["width"]
+        assert abs(before["y"] - after["y"]) < 2
+        page.keyboard.press("t")
+        assert toc.is_visible() and abs(before["y"] - active.bounding_box()["y"]) < 2
+        assert not page.evaluate("() => !!unsaved")
+        assert not list(state.rglob("*.json"))
+        assert toc.locator(".current").inner_text() == "Detail"
+
+        # Folding an ancestor keeps nested state and never jumps the article.
+        folds = toc.locator(".fold")
+        folds.nth(1).click()
+        assert toc.locator(".current").inner_text() == "Section"
+        folds.first.click()
+        assert toc.locator(".current").inner_text() == "Intro"
+        assert toc.get_by_text("End", exact=True).is_visible()
+        folds.first.click()
+        assert not toc.get_by_text("Detail", exact=True).is_visible()
+        folds.nth(1).click()
+        assert toc.locator(".current").inner_text() == "Detail"
+        assert active.get_attribute("data-id") == "42"
+
+        page.set_viewport_size({"width": 360, "height": 720})
+        toc.wait_for(state="hidden")
+        assert page.evaluate("document.body.scrollWidth <= innerWidth")
+        toggle.click()
+        assert toc.is_visible()
+        page.keyboard.press("Escape")
+        assert not toc.is_visible()
+        page.keyboard.press("t")
+        toc.get_by_text("End", exact=True).click()
+        page.locator(".block.active h1", has_text="End").wait_for()
+        assert not toc.is_visible()
+        page.set_viewport_size({"width": 960, "height": 720})
+        toc.wait_for()
+        assert toc.locator(".current").inner_text() == "End"
+        page.close()
+
+
 def check_punctuation(browser):
     doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "punctuation.md"
     prose = "It’s “C++” — don’t replace \"quotes\" or 'x'. 中文的“引号”、省略号……"
@@ -294,6 +426,7 @@ def check_punctuation(browser):
         page = browser.new_page()
         page.set_default_timeout(3000)
         page.goto(url)
+        assert not page.locator("#toggle-outline").is_visible()
         paragraph = page.locator("article p")
         assert paragraph.text_content() == prose
         assert "".join(paragraph.locator(".cjk").all_text_contents()) == "中文的“引号”省略号……"
@@ -518,6 +651,7 @@ def check():
         check_local_links(browser)
         check_progress(browser)
         check_outline(browser)
+        check_collapsible_outline(browser)
         check_punctuation(browser)
         check_inline_math(browser)
         check_yank(browser)
@@ -608,6 +742,7 @@ def check_reader(browser):
         page.wait_for_timeout(120)
         assert read_selection() is None
         source = page.locator("code.language-mermaid").text_content().strip()
+        page.locator("#toggle-outline").click()
         page.locator("#outline button", has_text="Mermaid").click()
         diagram = page.locator("pre.diagram img")
         diagram.wait_for()
@@ -669,6 +804,7 @@ def check_reader(browser):
             page.locator('.block.active[data-id="0"]').wait_for()
             keys("Escape")
             wait(None)
+            page.locator("#toggle-outline").click()
             page.locator("#outline button").last.click()
             page.locator('.block.active[data-id="959"]').wait_for()
             page.locator('.block[data-id="960"]').wait_for()
@@ -797,6 +933,7 @@ def check_reader(browser):
             keys("G")
             last = page.locator(".block.active p", has_text="last")
             last.wait_for()
+            page.locator("#toggle-outline").click()
             assert page.locator("#outline .current").inner_text() == "Heading 89"
             assert page.locator("#outline .current").evaluate("""el => {
                 const box = el.closest("nav").getBoundingClientRect();

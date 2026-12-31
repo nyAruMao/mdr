@@ -2,6 +2,13 @@
 
 const $ = selector => document.querySelector(selector);
 const article = $("article");
+if (article.dataset.tab) {
+  let tab = new EventSource(article.dataset.tab);
+  addEventListener("pagehide", () => tab.close());
+  addEventListener("pageshow", event => {
+    if (event.persisted) tab = new EventSource(article.dataset.tab);
+  });
+}
 const chunks = [...article.children];
 const blocks = []; // Sparse, keyed by document-wide block ID.
 const mounted = new Set(), nearby = new Set([0]), pending = new Map();
@@ -26,7 +33,7 @@ function blockOf(node) {
   return (node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement)?.closest(".block");
 }
 
-function setCurrent(i, reveal = false) {
+function setCurrent(i, reveal = false, interaction) {
   if (!blocks[i]) return;
   blocks[current]?.classList.remove("active");
   current = i;
@@ -38,7 +45,7 @@ function setCurrent(i, reveal = false) {
     blocks[i].scrollIntoView({block: tall ? "start" : "center"});
   }
   progress();
-  rememberPosition();
+  rememberPosition(interaction);
 }
 
 // Binary search the ordered placeholders without measuring the entire document.
@@ -249,7 +256,7 @@ async function load(index) {
       chunk.style.height = "";
       register(index);
       progress();
-      if (waitingForBlock) rememberPosition();
+      if (waitingForBlock) rememberPosition(waitingForBlock);
       return true;
     } catch {
       message("加载正文失败，请检查本地服务");
@@ -302,7 +309,7 @@ function reset() {
 }
 
 let navigation = 0, generation = 0, keysPending = 0, keyQueue = Promise.resolve();
-async function jump(i, remember = false) {
+async function jump(i, remember = false, interaction = performance.now()) {
   const token = ++navigation;
   if (!blocks[i] && !await ensure(i)) return;
   if (token !== navigation) return;
@@ -314,20 +321,90 @@ async function jump(i, remember = false) {
   }
   reset();
   caret = null;
-  setCurrent(i, true);
+  setCurrent(i, true, interaction);
   return true;
 }
 
-for (const button of $("#outline").children) {
+const toc = $("#toc"), toggleOutline = $("#toggle-outline");
+const narrow = matchMedia("(max-width: 850px)");
+const outline = $("#outline");
+const parents = [];
+for (const button of [...outline.children]) {
   const i = +button.dataset.id;
   if (button.dataset.anchor) {
     anchors.set(button.dataset.anchor, i);
     names.set(i, button.dataset.anchor);
   }
-  button.onclick = () => jump(i, true);
-  headings.push({i, button});
+  button.onclick = () => {
+    if (narrow.matches) showOutline(false);
+    jump(i, true);
+  };
+  // The index is flat, including when a document skips a heading level.
+  while (parents.length && parents.at(-1).level >= button.dataset.level) parents.pop();
+  const parent = parents.at(-1);
+  if (parent) {
+    parent.children ??= makeBranch(parent.button);
+    parent.children.append(button);
+  }
+  const heading = {i, button, parent, level: button.dataset.level};
+  headings.push(heading);
+  parents.push(heading);
 }
-if (!headings.length) $("nav").hidden = true;
+
+function makeBranch(button) {
+  const branch = document.createElement("div");
+  branch.className = "branch";
+  const children = document.createElement("div");
+  children.id = "sections-" + button.dataset.id;
+  const fold = document.createElement("button");
+  fold.className = "fold";
+  fold.setAttribute("aria-label", "子目录 " + button.textContent);
+  fold.setAttribute("aria-controls", children.id);
+  fold.setAttribute("aria-expanded", "true");
+  fold.onmousedown = event => event.preventDefault();
+  fold.onclick = () => {
+    children.hidden = !children.hidden;
+    fold.setAttribute("aria-expanded", String(!children.hidden));
+    progress();
+  };
+  button.replaceWith(branch);
+  branch.append(fold, button, children);
+  return children;
+}
+
+let desktopOutline = false;
+function setOutline(open) {
+  toc.hidden = !open;
+  toggleOutline.setAttribute("aria-expanded", String(open));
+}
+toggleOutline.hidden = !headings.length;
+
+function showOutline(open) {
+  if (!headings.length) return;
+  if (!narrow.matches) desktopOutline = open;
+  const pos = readingPosition();
+  if (!open && toc.contains(document.activeElement)) toggleOutline.focus({preventScroll: true});
+  setOutline(open);
+  // Preserve the visible passage through line wrapping. The scroll event
+  // from this correction must not become a new reading position.
+  if (pos && !narrow.matches) {
+    const rect = blocks[pos.block].getBoundingClientRect();
+    const fraction = Math.max(0, (90 - pos.top) / Math.max(1, pos.height));
+    scrollBy(0, rect.top - pos.top + fraction * (rect.height - pos.height));
+    lastPosition = readingPosition();
+  }
+  refreshOutline();
+}
+toggleOutline.onmousedown = event => event.preventDefault();
+toggleOutline.onclick = () => showOutline(toc.hidden);
+narrow.onchange = () => {
+  setOutline(headings.length > 0 && !narrow.matches && desktopOutline);
+  refreshOutline();
+};
+document.addEventListener("pointerdown", event => {
+  if (narrow.matches && !toc.hidden && !toc.contains(event.target) &&
+      !toggleOutline.contains(event.target)) showOutline(false);
+});
 
 history.scrollRestoration = "manual";
 article.addEventListener("click", event => {
@@ -376,11 +453,11 @@ function readingPosition() {
   return {block: +block.dataset.id, top: rect.top, height: rect.height};
 }
 
-function rememberPosition() {
+function rememberPosition(interaction = performance.now()) {
   if (!tracking) return;
   const pos = readingPosition();
   const selecting = mode || inReader();
-  waitingForBlock = !pos && !selecting;
+  waitingForBlock = !pos && !selecting ? interaction : false;
   if (!pos) return; // Retry after a placeholder has been loaded.
   // Replacing a placeholder above the viewport can change scrollY without
   // changing the passage on screen. Allow for subpixel scroll anchoring.
@@ -391,7 +468,7 @@ function rememberPosition() {
   const fraction = Math.min(1, Math.max(0, (90 - pos.top) / Math.max(1, pos.height)));
   const viewport = Math.min(1, Math.max(0, (pos.top + fraction * pos.height) / innerHeight));
   unsaved = {block: pos.block, fraction, viewport,
-             updated_us: Math.floor((performance.timeOrigin + performance.now()) * 1000)};
+             updated_us: Math.floor((performance.timeOrigin + interaction) * 1000)};
   saveTimer ??= setTimeout(flushPosition, 500);
 }
 
@@ -419,18 +496,20 @@ function progress() {
   const block = currentVisible() ? blocks[current] : visibleBlock();
   if (!block) return;
   const i = firstWhere(headings, h => h.i > +block.dataset.id);
-  const active = headings[Math.max(0, i - 1)];
+  let active = headings[Math.max(0, i - 1)];
+  for (let h = active?.parent; h; h = h.parent) {
+    if (h.children.hidden) active = h;
+  }
   if (active !== activeHeading) {
     activeHeading?.button.classList.remove("current");
     active?.button.classList.add("current");
     activeHeading = active;
     // Scroll just the outline. scrollIntoView would also move the article.
-    const nav = $("nav");
-    if (active && nav.clientHeight) {
+    if (active && toc.clientHeight) {
       const item = active.button.getBoundingClientRect();
-      const box = nav.getBoundingClientRect();
+      const box = toc.getBoundingClientRect();
       if (item.top < box.top || item.bottom > box.bottom) {
-        nav.scrollTop += item.top - box.top - (box.height - item.height) / 2;
+        toc.scrollTop += item.top - box.top - (box.height - item.height) / 2;
       }
     }
   }
@@ -456,12 +535,12 @@ addEventListener("scroll", () => {
   progress();
   rememberPosition();
 }, {passive: true});
-addEventListener("resize", () => {
-  // The outline may just have changed from hidden to visible.
+function refreshOutline() {
   activeHeading?.button.classList.remove("current");
   activeHeading = null;
   progress();
-});
+}
+addEventListener("resize", refreshOutline);
 progress();
 setCurrent(0);
 
@@ -828,6 +907,16 @@ document.addEventListener("keydown", async event => {
   }
   if (!totalBlocks || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
   const key = ({ArrowLeft: "h", ArrowRight: "l", ArrowDown: "j", ArrowUp: "k"})[event.key] || event.key;
+  if (key === "t" && headings.length) {
+    event.preventDefault();
+    pendingG = false;
+    if (!event.repeat) showOutline(toc.hidden);
+    return;
+  }
+  if (key === "Escape" && narrow.matches && !toc.hidden) {
+    showOutline(false);
+    return;
+  }
   if (key === "Escape") {
     cancelMotions();
     reset();
@@ -838,10 +927,12 @@ document.addEventListener("keydown", async event => {
     return;
   }
   event.preventDefault();
+  // Use the time of the key, even if its destination chunk loads later.
+  const interaction = performance.now();
   const epoch = generation;
   keysPending++;
   keyQueue = keyQueue.then(() => {
-    if (epoch === generation) return motion(key, event.repeat, epoch);
+    if (epoch === generation) return motion(key, event.repeat, epoch, interaction);
   }).catch(error => {
     console.error(error);
     message("移动失败，请重试");
@@ -850,7 +941,7 @@ document.addEventListener("keydown", async event => {
   });
 });
 
-async function motion(key, repeat, epoch) {
+async function motion(key, repeat, epoch, interaction) {
   if (!mode && ["j", "k", "h", "l", "v", "V", "[", "]", "g", "G"].includes(key)) syncViewport();
   const goStart = key === "g" && pendingG;
   pendingG = key === "g" && !goStart;
@@ -861,7 +952,7 @@ async function motion(key, repeat, epoch) {
   }
   if (mode !== "v" && (goStart || key === "G")) {
     const id = goStart ? 0 : totalBlocks - 1;
-    if (mode !== "V") return jump(id, true);
+    if (mode !== "V") return jump(id, true, interaction);
     if (await ensure(id) && epoch === generation && mode === "V") { setCurrent(id); paint(); }
     return;
   }
@@ -905,10 +996,10 @@ async function motion(key, repeat, epoch) {
     if (mode === "V") {
       if (!blocks[next] && !await ensure(next)) return;
       if (epoch === generation && mode === "V") { setCurrent(next); paint(); }
-    } else return jump(next);
+    } else return jump(next, false, interaction);
   } else if (!mode && (key === "]" || key === "[")) {
     const target = key === "]" ? headings.find(h => h.i > current) : headings.findLast(h => h.i < current);
-    if (target) return jump(target.i, true);
+    if (target) return jump(target.i, true, interaction);
   }
 }
 

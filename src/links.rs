@@ -49,17 +49,26 @@ struct Files {
 
 pub struct Library {
     pub first: Arc<Document>,
+    pub root: PathBuf,
     files: Mutex<Files>,
 }
 
 impl Library {
-    pub fn new(doc: Index, path: PathBuf, base: PathBuf) -> Self {
+    pub fn new(doc: Index, path: PathBuf, root: PathBuf) -> Self {
+        // A detached reader can start on a nested book. Resolve its links
+        // relative to that book while retaining the original library boundary.
+        let base = if path.is_absolute() {
+            path.parent().unwrap_or(&root).to_owned()
+        } else {
+            root.clone()
+        };
         let files = Files {
             ids: HashMap::from([(path.clone(), 0)]),
             paths: vec![path.clone()],
             opened: LruCache::new(3.try_into().unwrap()),
         };
         Self {
+            root,
             first: Arc::new(Document {
                 number: 0,
                 doc,
@@ -72,7 +81,7 @@ impl Library {
 
     pub fn register(&self, from: &Document, href: &str) -> Option<usize> {
         let path = from.base.join(relative(href)?).canonicalize().ok()?;
-        if !path.starts_with(&self.first.base) || !markdown(&path) || !path.is_file() {
+        if !path.starts_with(&self.root) || !markdown(&path) || !path.is_file() {
             return None;
         }
         let mut files = self.files.lock().unwrap();
