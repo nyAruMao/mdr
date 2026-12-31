@@ -180,6 +180,59 @@ def check_terminal_launch(browser):
     assert not json.loads(subprocess.check_output([BIN, "--sessions"]))
 
 
+def check_html_launch(browser):
+    root = Path(os.environ["XDG_RUNTIME_DIR"]) / "html-launch"
+    root.mkdir()
+    doc = root / "file with spaces.md"
+    doc.write_text("# File\n\n" + "passage\n\n" * 130 + "Last")
+    opener = root / ("open" if sys.platform == "darwin" else "xdg-open")
+    opener.write_text("""#!/usr/bin/env python3
+import os, sys
+with open(os.path.join(os.environ['XDG_STATE_HOME'], 'urls'), 'a') as f:
+    print(os.getsid(0) == os.getpid(), sys.argv[1], file=f)
+""")
+    opener.chmod(0o700)
+    env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", XDG_STATE_HOME=str(root))
+    pages = []
+    urls = []
+    for path, source, title in [(doc, None, "File"), ("-", "# Piped", "Piped")]:
+        # Completion checks both CLI exit and closure of inherited output pipes.
+        result = subprocess.run([BIN, "--html", "--images", "off", path], input=source,
+                                text=True, capture_output=True, check=True, timeout=4, env=env)
+        url = result.stdout.strip()
+        assert url.startswith("http://127.0.0.1:")
+        urls.append(url)
+        page = browser.new_page()
+        page.set_default_timeout(4000)
+        page.goto(url)
+        pages.append(page)
+        assert page.locator("article h1").inner_text() == title
+        assert page.locator("article").get_attribute("data-tab") == "tab"
+        assert page.locator("article").get_attribute("data-images") == "off"
+        assert page.locator("article").get_attribute("data-progress") == ("on" if path == doc else "off")
+    # A hangup can reach the opener before it has launched the browser.
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        if (root / "urls").exists() and len((root / "urls").read_text().splitlines()) == len(urls):
+            break
+        sleep(0.02)
+    assert sorted((root / "urls").read_text().splitlines()) == sorted(f"True {url}" for url in urls)
+    assert len(terminal_smoke.query("--sessions")) == 2
+    page = pages[0]
+    page.keyboard.press("G")
+    page.locator('.block.active[data-id="131"]').wait_for()
+    page.keyboard.press("V")
+    page.wait_for_selector("#identifier.live")
+    sid = page.locator("#identifier").get_attribute("data-session")
+    assert read_selection(sid)["text"] == "Last"
+    for page in pages:
+        page.close()
+    deadline = monotonic() + 12
+    while terminal_smoke.query("--sessions"):
+        assert monotonic() < deadline, "--html reader outlived its last tab"
+        sleep(0.1)
+
+
 def check_local_links(browser):
     root = Path(os.environ["XDG_RUNTIME_DIR"])
     folder = root / "book"
@@ -327,6 +380,36 @@ def check_progress(browser):
     assert not errors, errors
 
 
+def check_anchors(browser):
+    doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "notes.md"
+    doc.write_text("# Intro\n\n[Example](#legacy)\n\n" + "paragraph\n\n" * 130 +
+                   "<a name='legacy'></a>\n\n**Example**[^x] {#ex}\n\n" + "paragraph\n\n" * 130 +
+                   "[^x]: *Answer*.\n\n- [x] done\n- [ ] pending")
+    with reader(doc) as (url, _):
+        page = browser.new_page()
+        page.set_default_timeout(4000)
+        page.goto(url)
+        assert page.locator("#outline button[data-id]").all_text_contents() == ["Intro"]
+        page.locator('a[href="#legacy"]').click()
+        page.locator(".block.active strong").wait_for()
+        assert page.url.endswith("#legacy")
+        assert page.locator(".block.active").inner_text() == "Example¹"
+        page.locator(".block.active a").click()
+        page.locator(".block.active .footnote em").wait_for()
+        assert page.url.endswith("#fn-1")
+        assert page.locator(".footnote").inner_text().strip() == "[1] Answer."
+        assert page.locator("article li").all_text_contents() == ["☑ done", "☐ pending"]
+        page.locator(".footnote a").click()
+        page.locator(".block.active strong").wait_for()
+        assert page.url.endswith("#ex")
+        page.close()
+        page = browser.new_page()
+        page.set_default_timeout(4000)
+        page.goto(url + "#fn-1")
+        page.locator(".block.active .footnote em").wait_for()
+        page.close()
+
+
 def check_outline(browser):
     root = Path(os.environ["XDG_RUNTIME_DIR"])
     doc = root / "headings.md"
@@ -366,7 +449,7 @@ def check_collapsible_outline(browser):
     doc.write_text("# Intro\n\n### Section\n\n#### Detail\n\n" +
                    (paragraph + "\n\n") * 80 + "# End")
     with reader(doc, state=state) as (url, _):
-        page = browser.new_page(viewport={"width": 960, "height": 720})
+        page = browser.new_page(viewport={"width": 855, "height": 720})
         page.set_default_timeout(4000)
         page.goto(url + "?block=42")
         page.evaluate("() => keyQueue")
@@ -417,6 +500,50 @@ def check_collapsible_outline(browser):
         page.close()
 
 
+def check_reading_width(browser):
+    root = Path(os.environ["XDG_RUNTIME_DIR"])
+    doc, state = root / "measure.md", root / "measure-state"
+    doc.write_text("# Intro\n\n" + ("A line of prose. " * 24 + "\n\n") * 100)
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.set_default_timeout(4000)
+    toggle, slider = page.locator("#width-toggle"), page.locator("#line-width")
+    paragraph = page.locator(".block.active p")
+    with reader(doc, state=state) as (url, _):
+        page.goto(url + "?block=42")
+        page.evaluate("() => keyQueue")
+        before = paragraph.bounding_box()
+        assert before["width"] == 33 * 18
+        toggle.click()
+        page.get_by_role("button", name="宽版").click()
+        assert paragraph.bounding_box()["width"] == 41 * 18
+        page.get_by_role("button", name="全宽").click()
+        assert paragraph.bounding_box()["width"] == page.locator("article").bounding_box()["width"]
+        page.get_by_role("button", name="标准").click()
+        slider.press("ArrowRight")
+        page.keyboard.press("Escape")
+        page.evaluate("() => widthWrite")
+        assert not slider.is_visible() and slider.input_value() == "34"
+        assert paragraph.bounding_box()["width"] == 34 * 18
+        assert abs(paragraph.bounding_box()["y"] - before["y"]) < 2
+        assert not page.evaluate("() => !!unsaved")
+        assert not (state / "mdr/progress").exists()
+        assert page.evaluate("""async () => (await fetch("width", {
+            method: "POST", headers: {"Content-Type":"application/json"}, body: "255"
+        })).status""") == 400
+        page.reload()
+        assert paragraph.bounding_box()["width"] == 34 * 18
+    # A new server has a different local origin.
+    with reader(doc, "--no-progress", state=state) as (url, _):
+        page.goto(url + "?block=42")
+        assert paragraph.bounding_box()["width"] == 34 * 18
+        page.set_viewport_size({"width": 360, "height": 720})
+        toggle.click()
+        assert slider.is_visible() and page.evaluate("document.body.scrollWidth <= innerWidth")
+        page.get_by_role("button", name="标准").click()
+        page.evaluate("() => widthWrite")
+        page.close()
+
+
 def check_punctuation(browser):
     doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "punctuation.md"
     prose = "It’s “C++” — don’t replace \"quotes\" or 'x'. 中文的“引号”、省略号……"
@@ -445,6 +572,104 @@ def check_punctuation(browser):
         paragraph.evaluate("p => getSelection().selectAllChildren(p)")
         page.wait_for_selector("#identifier.live")
         assert read_selection(sid)["text"] == prose
+        page.close()
+
+    title = "What’s New in the Second Edition?"
+    mixed = "It’s 中文的‘引号’"
+    doc.write_text(f"## {title}\n\n## {mixed}\n\n| {mixed} |\n| --- |\n| 1 |")
+    with reader(doc) as (url, _):
+        page = browser.new_page()
+        # Simulate a desktop that picks a CJK face for system-ui even
+        # when the test browser normally defaults to a Latin face.
+        def cjk_system_font(route):
+            response = route.fetch()
+            css = response.text().replace("system-ui", '"Noto Sans CJK SC", system-ui')
+            route.fulfill(response=response, body=css)
+
+        page.route("**/reader.css", cjk_system_font)
+        page.goto(url)
+        page.locator("#toggle-outline").click()
+        for selector in ("article h2", "#outline [data-id]", "article th"):
+            labels = page.locator(selector)
+            assert labels.all_text_contents() == ([mixed] if selector == "article th" else [title, mixed])
+            assert labels.last.locator(".cjk").text_content() == "中文的‘引号’"
+            widths = labels.evaluate_all("""async elements => {
+                await document.fonts.ready;
+                return elements.map(el => {
+                    const text = el.firstChild, i = text.data.indexOf("’");
+                    const r = new Range();
+                    r.setStart(text, i);
+                    r.setEnd(text, i + 1);
+                    return r.getBoundingClientRect().width / parseFloat(getComputedStyle(el).fontSize);
+                });
+            }""")
+            assert all(0 < em < .5 for em in widths), (selector, widths)
+        page.close()
+
+
+def check_wide_math(browser):
+    doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "wide.md"
+    doc.write_text("# Start\n\n" + "Prose " * 80 + "\n\n" +
+                   "See $" + "a+" * 30 + "b$.\n\n" +
+                   "$$" + "a+" * 24 + "b$$\n\n" +
+                   "$$" + "a+" * 80 + "b$$")
+    with reader(doc) as (url, _):
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        page.goto(url)
+        page.evaluate("() => document.fonts.ready")
+        article = page.locator("article")
+        display = page.locator(".math-block").first
+        inline = page.locator(".math-inline")
+        for outline in (False, True):
+            if outline:
+                page.keyboard.press("t")
+            width = article.bounding_box()["width"]
+            if outline:
+                assert article.bounding_box()["x"] >= page.locator("#toc").bounding_box()["width"]
+            else:
+                assert width > 0.9 * 1440
+            assert display.bounding_box()["width"] == width
+            for formula in (inline, display):
+                assert formula.evaluate("el => el.clientWidth > 730 && el.scrollWidth === el.clientWidth")
+            assert page.locator("article p").first.bounding_box()["width"] == 33 * 18
+            assert page.locator(".math-block").last.evaluate("el => el.scrollWidth > el.clientWidth")
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+        page.set_viewport_size({"width": 390, "height": 800})
+        assert page.evaluate("document.body.scrollWidth <= innerWidth")
+        assert display.evaluate("el => { el.scrollLeft = 50; return el.scrollLeft > 0; }")
+        page.close()
+
+
+def check_numbered_math(browser):
+    doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "numbered.md"
+    doc.write_text("# Intro\n\nPrecision\n\n" +
+                   r"$$P=\frac{TP}{TP+FP}\tag{1.30}$$" + "\n\n" +
+                   "$$" + "a+" * 24 + r"b\tag{1.31}$$")
+    with reader(doc) as (url, _):
+        page = browser.new_page(viewport={"width": 1800, "height": 900})
+        page.goto(url)
+        page.evaluate("() => document.fonts.ready")
+        for width in (1800, 1440, 390):
+            page.set_viewport_size({"width": width, "height": 900})
+            if width == 1440:
+                page.keyboard.press("t")
+            short, wide = page.locator(".math-block").evaluate_all("""nodes => {
+                const prose = document.querySelector('article p').getBoundingClientRect();
+                const mid = rect => (rect.left + rect.right) / 2;
+                return nodes.map(node => {
+                    const row = node.querySelector('mtr');
+                    const body = row.children[1].getBoundingClientRect();
+                    const tag = row.lastElementChild.querySelector('mtext').getBoundingClientRect();
+                    return [mid(body) - mid(prose), tag.right - prose.right,
+                            tag.left - body.right, node.scrollWidth > node.clientWidth];
+                });
+            }""")
+            assert abs(short[0]) < 1 and abs(short[1]) < 1 and not short[3], short
+            assert short[2] > 0 and wide[2] > 0
+            if width > 1000:
+                assert abs(wide[0]) < 1 and wide[1] > 0 and not wide[3], wide
+            else:
+                assert wide[3] and page.evaluate("document.body.scrollWidth <= innerWidth")
         page.close()
 
 
@@ -559,6 +784,9 @@ def check_yank(browser):
                 getSelection().setBaseAndExtent(p.querySelector("msup > mrow mi").firstChild, 0, p, p.childNodes.length);
             }""")
             yank(r"iπ+1=0 和 $\mathcal X$")
+            # The clipboard write completes before the server acknowledges
+            # clearing the previous selection. Wait for the new live ID.
+            page.wait_for_selector("#identifier:not(.live)")
             page.locator("[data-alt]").first.evaluate("el => getSelection().selectAllChildren(el.parentNode)")
             page.wait_for_selector("#identifier.live")
             assert read_selection(sid)["text"] == image
@@ -648,11 +876,16 @@ def check():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
         check_terminal_launch(browser)
+        check_html_launch(browser)
         check_local_links(browser)
+        check_anchors(browser)
         check_progress(browser)
         check_outline(browser)
         check_collapsible_outline(browser)
+        check_reading_width(browser)
         check_punctuation(browser)
+        check_wide_math(browser)
+        check_numbered_math(browser)
         check_inline_math(browser)
         check_yank(browser)
         check_radicals(browser)

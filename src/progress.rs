@@ -1,17 +1,12 @@
 //! A last-read location for each canonical file. Keep state outside the book
 //! and avoid retaining its path, text, browser URL or selection.
-use crate::{document::Index, layout::Location, links::Document, session};
+use crate::{document::Index, layout::Location, links::Document, state};
 use serde::{Deserialize, Serialize};
 use siphasher::{sip, sip128};
 use std::{
     cmp::Reverse,
-    env,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt},
-    },
+    io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -132,14 +127,7 @@ pub struct Store(PathBuf);
 
 impl Store {
     pub fn from_env() -> Option<Self> {
-        let absolute = |var| {
-            env::var_os(var)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        };
-        let root = absolute("XDG_STATE_HOME")
-            .or_else(|| absolute("HOME").map(|h| h.join(".local/state")))?;
-        Some(Self(root.join("mdr/progress")))
+        Some(Self(state::dir()?.join("progress")))
     }
 
     fn path(&self, file: &Document) -> PathBuf {
@@ -150,16 +138,7 @@ impl Store {
     }
 
     fn read(path: &Path) -> Option<Record> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > 4096 {
-            return None;
-        }
-        let record: Record = serde_json::from_reader(file.take(4096)).ok()?;
+        let record: Record = state::read(path)?;
         (record.version == 1 && record.updated_us <= now_us() && record.location.valid_offsets())
             .then_some(record)
     }
@@ -174,39 +153,19 @@ impl Store {
         }
         let record = Record::new(&file.doc, location, updated_us.min(now_us()));
         let path = self.path(file);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.0)?;
-        let directory = File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&self.0)?;
-        // Serialize the timestamp check and rename across tabs and processes.
-        // A late pagehide or closing an idle terminal must not roll back a book.
-        directory.lock()?;
-        if Self::read(&path).is_some_and(|old| old.updated_us >= record.updated_us) {
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec(&record)?;
-        let temp = self.0.join(format!(".{}.tmp", session::random(12)));
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        let result = out.write_all(&bytes).and_then(|()| fs::rename(&temp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(temp);
-        }
-        result
+        // Check timestamps under the same lock as the rename, so a late
+        // pagehide or closing an idle terminal cannot roll back a book.
+        state::save(&path, &record, || {
+            Self::read(&path).is_some_and(|old| old.updated_us >= record.updated_us)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::session;
+    use std::{env, fs, os::unix::fs::PermissionsExt};
 
     fn index(text: &str) -> Index {
         Index::build(text.into(), 64)

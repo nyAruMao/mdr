@@ -8,6 +8,7 @@ mod picture;
 mod preview;
 mod progress;
 mod session;
+mod state;
 mod tty;
 mod web;
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -41,17 +42,17 @@ struct Args {
     /// Markdown file or - for stdin
     #[arg(required_unless_present_any=["selection","sessions"], conflicts_with_all=["selection","sessions"])]
     file: Option<PathBuf>,
-    /// Open a local HTML reader
+    /// Open a browser reader in the background
     #[arg(long, group = "mode")]
     html: bool,
-    // Internal handoff from O. Stdin carries the indexed file's source,
+    // Internal handoff from --html or O. Stdin carries the Markdown source,
     // while the file argument supplies its canonical identity for progress.
     #[arg(long, hide = true, requires = "no_open")]
     browser_root: Option<PathBuf>,
     /// Monitor selections for this document in a separate terminal
     #[arg(long, conflicts_with_all=["sessions","selection","plain","no_open"])]
     watch: bool,
-    /// Print the local URL without opening a browser
+    /// Serve in the foreground and print the local URL
     #[arg(long, requires = "html")]
     no_open: bool,
     /// Print without the full-screen pager
@@ -104,18 +105,19 @@ fn run() -> Result<()> {
         }
     }
     let detached = args.browser_root.is_some();
-    let (path, root, text) = if let Some(root) = args.browser_root {
-        anyhow::ensure!(
-            root.is_absolute() && path.starts_with(&root),
-            "Invalid browser root"
-        );
+    let (path, root, text) = if stdin || detached {
+        let root = if let Some(root) = args.browser_root {
+            anyhow::ensure!(
+                root.is_absolute() && (stdin || path.starts_with(&root)),
+                "Invalid browser root"
+            );
+            root
+        } else {
+            env::current_dir()?
+        };
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;
         (path, root, text)
-    } else if stdin {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text)?;
-        (path, env::current_dir()?, text)
     } else {
         let text = fs::read_to_string(&path).with_context(|| path.display().to_string())?;
         let path = path.canonicalize()?;
@@ -130,6 +132,13 @@ fn run() -> Result<()> {
         Images::Kitty => true,
         Images::Auto => args.html || output_tty && kitty_terminal(),
     };
+    let progress = !stdin && !args.no_progress;
+    if args.html && !args.no_open && !args.watch {
+        let (url, _waiter) = web::launch(&path, &root, &text, images, progress)?;
+        writeln!(io::stdout(), "{url}")?;
+        web::open_browser(&url).context("could not open browser")?;
+        return Ok(());
+    }
     let mut state = Session::new(
         Index::build(text, 64),
         path,
@@ -144,7 +153,7 @@ fn run() -> Result<()> {
         layout::print(&state, cfg)?;
         return Ok(());
     }
-    if !stdin && !args.no_progress {
+    if progress {
         state.progress = progress::Store::from_env();
     }
     let state = Arc::new(state);
@@ -165,18 +174,14 @@ fn run() -> Result<()> {
 
     let tabs = detached.then(|| Arc::new(web::Tabs::new()));
     let url = web::start(state.clone(), images, tabs.clone())?;
-    if !args.watch {
-        writeln!(io::stdout(), "{url}")?;
-        io::stdout().flush()?;
-    }
-    if !args.no_open
-        && let Err(e) = web::open_browser(&url)
-    {
-        let _ = writeln!(io::stderr(), "mdr: {e}");
-    }
     if args.watch {
+        if let Err(e) = web::open_browser(&url) {
+            let _ = writeln!(io::stderr(), "mdr: {e}");
+        }
         return tty::finish(preview::watch(&state.path, Some(&state.sid)));
     }
+    writeln!(io::stdout(), "{url}")?;
+    io::stdout().flush()?;
     // A PTY is not necessarily our controlling terminal, so closing the
     // window need not send SIGHUP. Leave headless and piped services alone.
     while !STOP.load(Ordering::Relaxed)

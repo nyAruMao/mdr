@@ -8,16 +8,16 @@ use crate::{
     links::external,
     math, picture,
     session::{self, Session, Span},
+    state,
 };
 use anyhow::Result;
-pub use launcher::{Launcher, Tabs};
+pub use launcher::{Launcher, Tabs, launch, open_browser};
 use pulldown_cmark::{CowStr, Event, Tag, TagEnd, html};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
     io::Read,
-    process::{Command, Stdio},
     sync::{Arc, LazyLock, OnceLock, atomic::Ordering},
     thread,
     time::Duration,
@@ -114,7 +114,7 @@ fn code_block(language: &str, source: &str) -> String {
 // in the same paragraph. Leave the text and its HTML escaping to pulldown.
 const SHARED_MARKS: [char; 6] = ['“', '”', '‘', '’', '…', '—'];
 
-fn prose(text: CowStr<'static>, out: &mut Vec<Event<'static>>) {
+fn prose<'a>(text: CowStr<'a>, out: &mut Vec<Event<'a>>) {
     static RUN: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}“”‘’…—]+").unwrap()
     });
@@ -144,7 +144,7 @@ fn prose(text: CowStr<'static>, out: &mut Vec<Event<'static>>) {
 fn fragment(state: &Session, images: bool, chunk: usize) -> String {
     let mut out = String::new();
     for i in state.doc.range(chunk) {
-        let mut events = state.doc.events(i).into_iter();
+        let mut events = state.doc.events(i).into_iter().peekable();
         let mut safe = vec![];
         while let Some(e) = events.next() {
             // Source HTML never becomes markup. All links and images use
@@ -155,6 +155,28 @@ fn fragment(state: &Session, images: bool, chunk: usize) -> String {
                     continue;
                 }
                 Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
+                Event::FootnoteReference(ref label)
+                | Event::Start(Tag::FootnoteDefinition(ref label)) => {
+                    let definition = matches!(e, Event::Start(_));
+                    let (marker, href) = state.doc.note_marker(label, definition);
+                    let marker = esc(&marker);
+                    let marker = match href {
+                        Some(href) => format!("{}{marker}</a>", link(state, href)),
+                        None => marker,
+                    };
+                    if definition {
+                        safe.push(Event::Html(r#"<aside class="footnote">"#.into()));
+                        if let Some(paragraph) =
+                            events.next_if(|e| matches!(e, Event::Start(Tag::Paragraph)))
+                        {
+                            safe.push(paragraph);
+                        }
+                        Event::InlineHtml(format!("{marker} ").into())
+                    } else {
+                        Event::InlineHtml(marker.into())
+                    }
+                }
+                Event::End(TagEnd::FootnoteDefinition) => Event::Html("</aside>".into()),
                 Event::Start(Tag::CodeBlock(kind)) => {
                     let (lang, source) = code::block(kind, &mut events);
                     Event::Html(code_block(&lang, &source).into())
@@ -202,19 +224,16 @@ fn page(state: &Session, images: bool, detached: bool) -> String {
     };
     let doc = &state.doc;
     let mut outline = String::new();
-    let names = doc
-        .anchors
-        .iter()
-        .map(|(k, v)| (*v, k))
-        .collect::<std::collections::HashMap<_, _>>();
     for (i, tag, name) in &doc.headings {
-        write!(
-            outline,
-            "<button data-id=\"{i}\" data-anchor=\"{}\" data-level=\"{tag}\">{}</button>",
-            esc(names[i]),
-            esc(name)
-        )
-        .unwrap();
+        write!(outline, "<button data-id=\"{i}\" data-level=\"{tag}\">").unwrap();
+        if name.contains(SHARED_MARKS) {
+            let mut label = Vec::new();
+            prose(name.as_str().into(), &mut label);
+            html::push_html(&mut outline, label.into_iter());
+        } else {
+            outline.push_str(&esc(name));
+        }
+        outline.push_str("</button>");
     }
     let mut sections = String::new();
     for (n, start) in doc.starts.iter().enumerate() {
@@ -248,6 +267,10 @@ fn page(state: &Session, images: bool, detached: bool) -> String {
                 } else {
                     "off"
                 },
+            )
+            .replace(
+                "{{anchors}}",
+                &esc(&serde_json::to_string(&doc.anchors).unwrap()),
             )
         + &sections
         + tail
@@ -333,6 +356,20 @@ fn send(req: Request, mime: &str, mut resp: Response<impl Read>) {
 const JSON: &str = "application/json; charset=utf-8";
 const HTML: &str = "text/html; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
+
+// Zero selects the full article width. A new launch has a new port, so
+// browser localStorage cannot carry a preference across reader sessions.
+fn valid_width(width: &u8) -> bool {
+    matches!(*width, 0 | 24..=60)
+}
+
+fn reading_width() -> u8 {
+    state::dir()
+        .and_then(|dir| state::read(&dir.join("reading-width.json")))
+        .filter(valid_width)
+        .unwrap_or(33)
+}
+
 struct Reader {
     state: Arc<Session>,
     host: String,
@@ -380,13 +417,14 @@ impl Reader {
         };
         if req.method() == &Method::Post {
             let progress = state.progress.as_ref().filter(|_| path == "progress");
-            if (progress.is_none() && path != "selection")
+            let width_request = path == "width";
+            if (progress.is_none() && !matches!(path, "selection" | "width"))
                 || header("Origin") != format!("http://{}", self.host)
                 || header("Content-Type").split(';').next() != Some("application/json")
             {
                 return fail(req, 403);
             }
-            let max = if progress.is_some() {
+            let max = if path != "selection" {
                 512
             } else {
                 4 * 1024 * 1024
@@ -403,6 +441,21 @@ impl Reader {
                 || bytes.len() > max
             {
                 return fail(req, 400);
+            }
+            if width_request {
+                let Some(width) = serde_json::from_slice::<u8>(&bytes)
+                    .ok()
+                    .filter(valid_width)
+                else {
+                    return fail(req, 400);
+                };
+                let Some(dir) = state::dir() else {
+                    return fail(req, 500);
+                };
+                if state::save(&dir.join("reading-width.json"), &width, || false).is_err() {
+                    return fail(req, 500);
+                }
+                return reply(req, 200, JSON, "true".into());
             }
             if let Some(store) = progress {
                 let Ok(pos) = serde_json::from_slice::<WebPosition>(&bytes) else {
@@ -464,14 +517,18 @@ impl Reader {
             {
                 // First-chunk math and image work belongs on the HTTP thread,
                 // never on the terminal's input loop.
+                let linked;
                 let html = if state.number == 0 {
                     self.initial
                         .get_or_init(|| page(state, self.images, self.tabs.is_some()))
-                        .clone()
                 } else {
-                    page(state, self.images, self.tabs.is_some())
+                    linked = page(state, self.images, self.tabs.is_some());
+                    &linked
                 };
-                (HTML, html)
+                (
+                    HTML,
+                    html.replacen("{{width}}", &reading_width().to_string(), 1),
+                )
             }
             "STIXTwoMath.otf" => {
                 // Reuse the terminal renderer's static font. A browser requests
@@ -549,22 +606,6 @@ pub fn start(state: Arc<Session>, images: bool, tabs: Option<Arc<Tabs>>) -> Resu
             })?;
     }
     Ok(url)
-}
-
-pub(crate) fn open_browser(url: &str) -> std::io::Result<()> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let mut child = Command::new(opener)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    thread::spawn(move || child.wait());
-    Ok(())
 }
 
 #[cfg(test)]

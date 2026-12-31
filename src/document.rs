@@ -2,7 +2,7 @@
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{BrokenLink, CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -10,13 +10,109 @@ type Heading = (usize, String, String);
 
 type Block = (&'static str, usize, usize);
 
+fn options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_TASKLISTS
+}
+
+#[derive(Default)]
+struct Footnote {
+    number: usize,
+    target: Option<String>,
+    backlink: Option<String>,
+}
+
+#[derive(Default)]
+struct Anchors {
+    ids: BTreeMap<String, usize>,
+    suffixes: HashMap<String, usize>,
+    names: HashMap<usize, String>,
+}
+
+impl Anchors {
+    fn add(&mut self, base: String, block: usize) {
+        let mut name = base.clone();
+        let n = self.suffixes.entry(base.clone()).or_default();
+        while self.ids.contains_key(&name) {
+            *n += 1;
+            name = format!("{base}-{n}");
+        }
+        self.ids.insert(name.clone(), block);
+        self.names.insert(block, name);
+    }
+
+    fn href(&mut self, block: usize, name: String) -> String {
+        if !self.names.contains_key(&block) {
+            self.add(name, block);
+        }
+        format!("#{}", self.names[&block].replace('%', "%25"))
+    }
+
+    // Reserve user IDs first. Number notes by first use, followed by
+    // unreferenced definitions in source order.
+    fn footnotes(
+        &mut self,
+        citations: Vec<(String, usize)>,
+        definitions: Vec<(String, usize)>,
+    ) -> HashMap<String, Footnote> {
+        let mut footnotes = HashMap::<String, Footnote>::new();
+        for (label, block) in citations {
+            let number = footnotes.len() + 1;
+            footnotes.entry(label).or_insert_with(|| Footnote {
+                number,
+                backlink: Some(self.href(block, format!("fnref-{number}"))),
+                target: None,
+            });
+        }
+        for (label, block) in definitions {
+            let number = footnotes.len() + 1;
+            let note = footnotes.entry(label).or_insert_with(|| Footnote {
+                number,
+                ..Footnote::default()
+            });
+            note.target
+                .get_or_insert_with(|| self.href(block, format!("fn-{}", note.number)));
+        }
+        footnotes
+    }
+}
+
+fn explicit_id(text: &str) -> Option<(&str, &str)> {
+    let (body, tail) = text.rsplit_once(" {#")?;
+    let id = tail.strip_suffix('}')?;
+    (!id.is_empty() && !id.contains(['{', '}']) && !id.contains(char::is_whitespace))
+        .then_some((body, id))
+}
+
+// Treat an empty anchor at the start of a paragraph as a location.
+// Other source HTML remains literal text.
+fn anchor_prefix(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    if !text.starts_with('<') {
+        return None;
+    }
+    static ANCHOR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)^<a\s+(?:name|id)\s*=\s*(?:"([^"\s<>]+)"|'([^'\s<>]+)')\s*>\s*</a>"#,
+        )
+        .unwrap()
+    });
+    let captures = ANCHOR.captures(text)?;
+    let name = captures.get(1).or_else(|| captures.get(2))?;
+    Some((text[captures[0].len()..].trim_start(), name.as_str()))
+}
+
 pub struct Index {
     text: String,
     lines: Vec<usize>,
     pub blocks: Vec<Block>,
     pub starts: Vec<usize>,
     pub headings: Vec<Heading>,
-    pub anchors: HashMap<String, usize>,
+    pub anchors: BTreeMap<String, usize>,
+    footnotes: HashMap<String, Footnote>,
+    note_stubs: HashMap<usize, String>,
     references: HashMap<String, (String, String)>,
 }
 
@@ -157,7 +253,7 @@ impl Index {
         let lines: Vec<usize> = std::iter::once(0)
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
-        let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH;
+        let options = options();
         let (masked, math) = display_blocks(&text, &lines, options);
         let parser = Parser::new_ext(masked.as_deref().unwrap_or(&text), options);
         let references = parser
@@ -176,8 +272,10 @@ impl Index {
         let mut blocks = Vec::new();
         let mut headings = Vec::new();
         let mut starts = vec![0];
-        let mut anchors = HashMap::new();
-        let mut suffixes = HashMap::new();
+        let mut anchors = Anchors::default();
+        let mut definitions = Vec::new();
+        let mut citations = Vec::new();
+        let mut note_stubs = HashMap::<usize, String>::new();
         let mut depth = 0;
         let mut heading: Option<(usize, String, String)> = None;
         let mut anchor_text = String::new();
@@ -189,28 +287,14 @@ impl Index {
                     if depth == 0
                         && let Some((id, tag, mut title)) = heading.take()
                     {
-                        let explicit = title
-                            .rsplit_once(" {#")
-                            .and_then(|(_, tail)| tail.strip_suffix('}'))
-                            .filter(|s| {
-                                !s.is_empty()
-                                    && !s.contains(['{', '}'])
-                                    && !s.contains(char::is_whitespace)
-                            })
-                            .map(str::to_owned);
-                        let base = if let Some(key) = explicit {
-                            title.truncate(title.len() - key.len() - 4);
+                        let base = if let Some((body, key)) = explicit_id(&title) {
+                            let key = key.to_owned();
+                            title.truncate(body.len());
                             key
                         } else {
                             slug(&anchor_text)
                         };
-                        let mut anchor = base.clone();
-                        let num = suffixes.entry(base.clone()).or_insert(0usize);
-                        while anchors.contains_key(&anchor) {
-                            *num += 1;
-                            anchor = format!("{base}-{num}");
-                        }
-                        anchors.insert(anchor, id);
+                        anchors.add(base, id);
                         headings.push((id, tag, title));
                     }
                     continue;
@@ -237,13 +321,45 @@ impl Index {
                     }
                     continue;
                 }
+                Event::FootnoteReference(label) => {
+                    let block = blocks.len() - 1;
+                    citations.push((label.to_lowercase(), block));
+                    // GFM resolves references only when the same parser sees
+                    // a definition. Supply just the labels used by this block.
+                    let stubs = note_stubs.entry(block).or_default();
+                    write!(stubs, "\n\n{}: .", &text[range]).unwrap();
+                    continue;
+                }
                 Event::Start(tag) => {
+                    if let Tag::FootnoteDefinition(label) = &tag {
+                        let block = if depth == 0 {
+                            blocks.len()
+                        } else {
+                            blocks.len() - 1
+                        };
+                        definitions.push((label.to_lowercase(), block));
+                    }
                     depth += 1;
                     if depth != 1 {
                         continue;
                     }
                     match tag {
-                        Tag::Paragraph => "paragraph",
+                        Tag::Paragraph => {
+                            let mut body = text[range.clone()].trim_end();
+                            if let Some((rest, name)) = anchor_prefix(body) {
+                                anchors.add(name.to_owned(), blocks.len());
+                                if rest.is_empty() {
+                                    // A standalone marker belongs to the following block.
+                                    continue;
+                                }
+                                body = rest;
+                            }
+                            if let Some((_, name)) = explicit_id(body) {
+                                anchors.add(name.to_owned(), blocks.len());
+                            }
+                            "paragraph"
+                        }
+                        Tag::FootnoteDefinition(_) => "footnote",
                         Tag::Heading { level, .. } => {
                             anchor_text.clear();
                             heading = Some((blocks.len(), level.to_string(), String::new()));
@@ -278,13 +394,17 @@ impl Index {
             }
             blocks.push((kind, start, end));
         }
+        anchors.ids.retain(|_, block| *block < blocks.len());
+        let footnotes = anchors.footnotes(citations, definitions);
         Self {
             text,
             lines,
             blocks,
             starts,
             headings,
-            anchors,
+            anchors: anchors.ids,
+            footnotes,
+            note_stubs,
             references,
         }
     }
@@ -328,6 +448,24 @@ impl Index {
             .copied()
     }
 
+    pub fn note_marker(&self, label: &str, definition: bool) -> (String, Option<&str>) {
+        let Some(note) = self.footnotes.get(&label.to_lowercase()) else {
+            return (format!("[^{label}]"), None);
+        };
+        if definition {
+            (format!("[{}]", note.number), note.backlink.as_deref())
+        } else {
+            let digits = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
+            let marker = note
+                .number
+                .to_string()
+                .bytes()
+                .map(|d| digits[(d - b'0') as usize])
+                .collect();
+            (marker, note.target.as_deref())
+        }
+    }
+
     // Formatted text without layout padding. Tables use tab-separated cells.
     pub fn literal(&self, i: usize) -> String {
         self.block_text(i, true)
@@ -356,6 +494,11 @@ impl Index {
         let mut events = self.events(i).into_iter();
         while let Some(e) = events.next() {
             match e {
+                Event::FootnoteReference(label) => out.push_str(&self.note_marker(&label, false).0),
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    out.push_str(&self.note_marker(&label, true).0);
+                    out.push(' ');
+                }
                 Event::Text(s)
                 | Event::Code(s)
                 | Event::InlineHtml(s)
@@ -406,6 +549,12 @@ impl Index {
         let mut raw = Cow::Borrowed(self.raw(id));
         match self.blocks[id].0 {
             "math_block" => return vec![Event::DisplayMath(raw.trim().to_owned().into())],
+            "paragraph" => {
+                let source = self.raw(id);
+                let source = anchor_prefix(source).map_or(source, |(rest, _)| rest);
+                raw =
+                    Cow::Borrowed(explicit_id(source.trim_end()).map_or(source, |(body, _)| body));
+            }
             "heading" if raw.contains(" {#") => {
                 static ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
                     regex::Regex::new(r"(?m) \{#[^\s{}]+\}([ \t#]*)$").unwrap()
@@ -414,8 +563,12 @@ impl Index {
             }
             _ => {}
         }
-        let (masked, math) = self.mask_math(&raw);
-        let stream = self.parser(&masked);
+        let (mut masked, math) = self.mask_math(&raw);
+        let end = masked.len();
+        if let Some(stubs) = self.note_stubs.get(&id) {
+            masked.to_mut().push_str(stubs);
+        }
+        let stream = self.parser(&masked).take_while(|(_, r)| r.start < end);
         let mut out = Vec::new();
         let mut in_cell = false;
         for (mut event, _) in stream {
@@ -443,6 +596,9 @@ impl Index {
                 _ => {}
             }
             match event {
+                Event::TaskListMarker(done) => {
+                    out.push(Event::Text(if done { "☑ " } else { "☐ " }.into()))
+                }
                 Event::Text(s) if !math.is_empty() && s.contains(MARK) => {
                     for (i, t) in s.split(MARK).enumerate() {
                         if i % 2 == 1
@@ -470,6 +626,7 @@ impl Index {
         if blocks.iter().any(|b| b.0 == "table")
             || src.contains(['$', '\\', '<', '~', '\t'])
             || src.contains("{#")
+            || src.contains("[^")
             || (!self.references.is_empty() && src.contains('['))
         {
             return None;
@@ -502,7 +659,7 @@ impl Index {
     fn parser<'a>(&'a self, src: &'a str) -> impl Iterator<Item = (Event<'a>, Range<usize>)> + 'a {
         Parser::new_with_broken_link_callback(
             src,
-            Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+            options(),
             Some(|link: BrokenLink<'_>| {
                 self.references
                     .get(&link.reference.to_lowercase())
@@ -704,6 +861,74 @@ mod tests {
             doc.literal(0),
             "parent\nchild\nnext\nexample\necho ok\ntext\nquote"
         );
+    }
+
+    #[test]
+    fn footnotes_resolve_across_chunks_and_preserve_source() {
+        let doc = Index::build(
+            concat!(
+                "# Title {#fn-1}\n\n",
+                "See[^First]: again[^first] and another[^two]. {#example}\n\n",
+                "[^two]: *Second* note.\n\n",
+                "[^First]: Text with [^two].\n\n    More text.\n\n",
+                "[^unused]: Standalone.\n\n",
+                "Unknown[^none] and literal `[^First]`.\n\n",
+                "~~~\n[^First]: code\n~~~"
+            )
+            .into(),
+            1,
+        );
+        assert_eq!(doc.len(), 7);
+        assert_eq!(doc.resolve("#fn-1"), Some(0));
+        assert_eq!(doc.resolve("#example"), Some(1));
+        assert_eq!(doc.resolve("#fn-1-1"), Some(3));
+        assert_eq!(doc.note_marker("first", true).1, Some("#example"));
+        assert_eq!(doc.note_marker("two", true).1, Some("#example"));
+        assert_eq!(doc.literal(1), "See¹: again¹ and another².");
+        assert!(doc.raw(1).ends_with("[^two]. {#example}"));
+        assert_eq!(doc.literal(2), "[2] Second note.");
+        assert_eq!(doc.literal(3), "[1] Text with ².\nMore text.");
+        assert_eq!(doc.literal(4), "[3] Standalone.");
+        assert_eq!(doc.note_marker("unused", true).1, None);
+        assert_eq!(doc.literal(5), "Unknown[^none] and literal [^First].");
+        assert_eq!(doc.literal(6), "[^First]: code");
+        let mut clipboard = String::new();
+        doc.append_clipboard_blocks(1..4, &mut clipboard);
+        assert_eq!(
+            clipboard,
+            "See¹: again¹ and another².\n\n[2] Second note.\n\n[1] Text with ².\nMore text."
+        );
+    }
+
+    #[test]
+    fn empty_anchors_target_text_without_executing_html() {
+        let d = Index::build(
+            "<a id=\"first\"></a>\n\n# Intro\n\n<a name='ex'></a> **Example**\n\n<a id='bad' onclick='x'></a>\n\n<a id='end'></a>".into(),
+            1,
+        );
+        assert_eq!(d.len(), 3);
+        assert_eq!(d.resolve("#first"), Some(0));
+        assert_eq!(d.resolve("#intro"), Some(0));
+        assert_eq!(d.resolve("#ex"), Some(1));
+        assert_eq!(d.literal(1), "Example");
+        assert_eq!(d.resolve("#bad"), None);
+        assert!(d.literal(2).contains("onclick"));
+        assert_eq!(d.resolve("#end"), None);
+    }
+
+    #[test]
+    fn paragraph_ids_and_task_lists() {
+        let d = Index::build(
+            "**Example** {#例子}\n\n# Title {#例子}\n\nCode `x {#code}`\n\n- [x] done\n- [ ] pending".into(),
+            1,
+        );
+        assert_eq!(d.resolve("#%E4%BE%8B%E5%AD%90"), Some(0));
+        assert_eq!(d.resolve("#例子-1"), Some(1));
+        assert_eq!(d.headings.len(), 1);
+        assert_eq!(d.literal(0), "Example");
+        assert_eq!(d.resolve("#code"), None);
+        assert_eq!(d.literal(2), "Code x {#code}");
+        assert_eq!(d.literal(3), "☑ done\n☐ pending");
     }
 
     #[test]

@@ -1015,6 +1015,18 @@ mod tests {
     }
 
     #[test]
+    fn follow_footnote_and_return_to_paragraph_anchor() {
+        let s = reader("[example](#ex)\n\n**Example**[^x] {#ex}\n\nText\n\n[^x]: Answer.");
+        let mut p = Pager::new(&s, CFG);
+        for block in [1, 3, 1] {
+            key(&mut p, Key::Enter);
+            assert_eq!(p.cursor.block, block);
+        }
+        ctrl(&mut p, 'o');
+        assert_eq!(p.cursor.block, 3);
+    }
+
+    #[test]
     fn toc_preview_and_jump_history() {
         let s = reader("# One\n\nhello\n\n## Two\n\nworld\n\n# Three");
         let mut p = Pager::new(&s, CFG);

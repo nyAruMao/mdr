@@ -29,12 +29,24 @@ header { top: 0; height: var(--bar); border-bottom: 1px solid var(--rule); gap: 
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 #identifier { flex: none; font: 13px ui-monospace, monospace; color: var(--muted); border: 1px solid var(--rule) }
 #identifier.live { background: var(--wash); color: var(--accent) }
+#width-panel { position: fixed; inset: calc(var(--bar) + 8px) clamp(12px,4vw,70px) auto auto;
+  width: min(268px, 100vw - 24px); margin: 0; padding: 16px; color: var(--ink);
+  background: var(--paper); border: 1px solid var(--rule); border-radius: 10px;
+  box-shadow: 0 8px 28px #0002; font-size: 14px }
+#width-panel label, #width-panel > div { display: flex; justify-content: space-between }
+#width-panel label { font-weight: 600 }
+#width-value { font-variant-numeric: tabular-nums }
+#line-width { width: 100%; margin: 16px 0; accent-color: var(--accent); cursor: pointer }
+#width-panel button { flex: 1; justify-content: center; padding: 6px }
+#width-panel button[aria-pressed=true], header:has(#width-panel:popover-open) #width-toggle {
+  color: var(--accent); background: var(--wash) }
 progress { position: absolute; bottom: -1px; left: 0; height: 2px; width: 100%;
   accent-color: var(--accent); border: none; background: transparent }
 progress::-webkit-progress-bar { background: transparent }
 progress::-webkit-progress-value { background: var(--accent) }
-main { display: grid; grid-template-columns: 200px minmax(0, 730px); justify-content: center;
-  gap: clamp(30px,5vw,92px); padding: calc(var(--bar) + 50px) 5vw 0 }
+main { display: grid; grid-template-columns: 200px minmax(0, 1fr);
+  gap: clamp(24px,3vw,48px); padding: calc(var(--bar) + 50px) clamp(22px,2.5vw,48px) 0 }
+main:has(nav[hidden]) { grid-template-columns: minmax(0, 1fr) }
 nav { position: sticky; top: calc(var(--bar) + 48px); align-self: start;
   max-height: calc(100vh - 180px); overflow: auto; font-size: 14px }
 nav h2 { font-size: 14px; margin: 0; font-weight: 650; letter-spacing: .06em }
@@ -49,20 +61,31 @@ nav h2 { padding: 6px 14px 15px }
   border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg) }
 #outline .fold[aria-expanded=true]::before { transform: translateY(-2px) rotate(45deg) }
 #outline button.current { color: var(--accent); background: var(--wash); font-weight: 600 }
-/* A CJK face can give the apostrophe in “it’s” a full em when Georgia is absent. */
-article { min-width: 0; outline: none;
-  font: 18px/1.9 Georgia, "Noto Serif", "Liberation Serif", "Times New Roman",
+/* Prefer Latin faces for contractions. Shared punctuation in CJK text
+   gets its own font because system-ui can give an apostrophe a full em. */
+article { --body-size: 18px; --measure: calc(var(--line-width, 33) * var(--body-size));
+  min-width: 0; outline: none;
+  font: var(--body-size)/1.9 Georgia, "Noto Serif", "Liberation Serif", "Times New Roman",
     "DejaVu Serif", "Noto Serif CJK SC", serif;
   overflow-wrap: anywhere; padding-bottom: calc(12vh + 130px) }
+html[data-width="0"] article { --measure: 100% }
 article .cjk { font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", SimSun, serif }
-article :is(h1, h2, h3, h4, th) .cjk {
+article :is(h1, h2, h3, h4, h5, h6, th), #outline [data-id] {
+  font-family: "Noto Sans", "Segoe UI", "Helvetica Neue", Arial, "Liberation Sans",
+    "DejaVu Sans", system-ui, sans-serif }
+article :is(h1, h2, h3, h4, h5, h6, th) .cjk, #outline .cjk {
   font-family: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif }
 article > section { display: flow-root }
-.block { position: relative; margin: 1.15em 0; scroll-margin: max(22vh, 72px) 0 }
+/* Keep the reading measure for prose. A formula can widen its block to
+   the available article width before it needs a local scrollbar. */
+.block { position: relative; margin: 1.15em auto; scroll-margin: max(22vh, 72px) 0;
+  width: min(100%, var(--measure)) }
+.block:has(.math-inline) { width: min-content; min-width: min(100%, var(--measure)); max-width: 100% }
+.block:has(> .math-block) { width: 100% }
 .block:first-child, .block:first-child > :first-child { margin-top: 0 }
 .block.active::before { content: ""; position: absolute; left: -17px; top: .35em;
   height: 1.35em; width: 3px; border-radius: 2px; background: var(--accent) }
-article h1, article h2, article h3, article h4 { line-height: 1.35; font-family: system-ui, sans-serif;
+article h1, article h2, article h3, article h4 { line-height: 1.35;
   margin: 1.65em 0 .55em; letter-spacing: -.025em; text-wrap: balance }
 article h1 { font-size: clamp(30px,3.2vw,40px); font-weight: 720 }
 article h2 { font-size: 1.38em }
@@ -75,6 +98,7 @@ article a[target="_blank"]::after { content: "↗" }
 article a[data-file]::after { content: "→" }
 article a[aria-disabled] { color: var(--muted); text-decoration: none }
 article p { margin: .8em 0 }
+article .footnote { font-size: .9em }
 article ul, article ol { padding-left: 1.45em }
 article li::marker { color: var(--accent) }
 article hr { border: 0; border-top: 1px solid var(--rule); margin: 2em 0 }
@@ -119,7 +143,7 @@ article p:has(> img:first-child + em:last-child) { text-align: center; color: va
 article p:has(> img:first-child + em:last-child) img { margin-bottom: .55em }
 article table { border-collapse: collapse; width: 100%; font-size: .94em; overflow-wrap: normal }
 th, td { padding: .48em 1em; text-align: left; border-bottom: 1px solid var(--rule); min-width: 4.5em }
-th { background: var(--detail); font: 600 .95em system-ui, sans-serif; padding-block: .85em;
+th { background: var(--detail); font-weight: 600; font-size: .95em; line-height: normal; padding-block: .85em;
   word-break: keep-all }
 td .math-inline, th .math-inline { white-space: nowrap }
 .align-center { text-align: center }
@@ -170,13 +194,13 @@ kbd { font-size: 12px; padding: 2px 6px; color: var(--ink) }
 #tools { display: flex; gap: 12px; align-items: center }
 #tools strong, output { color: var(--accent) }
 @media (max-width: 850px) {
-  main { display: block; margin: auto; max-width: 760px; padding: 96px 7vw 72px }
+  main { display: block; padding-block: 96px 72px }
   #hint span { display: none }
   nav { position: fixed; z-index: 3; top: calc(var(--bar) + 8px); left: 12px;
     width: min(320px, 100vw - 24px); max-height: calc(100dvh - var(--bar) - 76px);
     padding: 12px; background: var(--paper); border: 1px solid var(--rule); border-radius: 10px;
     box-shadow: 0 8px 28px #0002; overscroll-behavior: contain }
-  article { font-size: 17px; padding-bottom: 12vh }
+  article { --body-size: 17px; padding-bottom: 12vh }
   header { gap: 4px }
   .filename { padding-left: 12px }
 }
@@ -191,7 +215,6 @@ kbd { font-size: 12px; padding: 2px 6px; color: var(--ink) }
 }
 .extract { position: fixed; left: -10000px; top: 0 }
 .extract [data-literal] { white-space: pre-wrap }
-main:has(nav[hidden]) { grid-template-columns: minmax(0,730px) }
 ::highlight(caret) { background: var(--accent); color: var(--paper) }
 .extract.pre { white-space: pre-wrap }
 .block.in-range { background: var(--select) }
@@ -202,4 +225,14 @@ math [data-layout*="padding-left: 0;"] { padding-left: 0 }
 math [data-layout*="padding-right: 0;"] { padding-right: 0 }
 math [data-layout*="padding-left:1em;"] { padding-left: 1em }
 math [data-layout*="padding-top: 0;"] { padding-block: 0 }
-math [data-layout*="width: 100%"] { width: 100% }
+math mtable[data-layout="width: 100%"] { width: min(100%, var(--measure)) }
+math mtd[data-layout^="width: 50%"] { width: 50%; white-space: nowrap }
+math mtd[data-layout^="width: 7.5%"] { width: 7.5%; white-space: nowrap }
+/* A single tagged equation has a spacer, the formula and the number.
+   Equal side tracks center the formula until the number needs the space. */
+.math-block mtable:has(> mtr:only-child > mtd:nth-child(3):last-child[data-layout^="width: 50%"]) {
+  display: block; width: fit-content; min-width: min(100%, var(--measure)); max-width: 100%;
+  > mtr { display: grid; grid-template-columns: 1fr max-content 1fr; align-items: center }
+  > mtr > mtd { display: block math; width: auto; padding-inline: 0 }
+  > mtr > mtd:last-child { justify-self: end; padding-left: .8em }
+}

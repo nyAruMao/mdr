@@ -34,7 +34,7 @@ k=1       2
 
 ### 浏览器公式
 
-math-core 将公式转为 MathML。浏览器使用内嵌的 STIX Two Math 字体，括号随矩阵或分段函数的高度伸缩。宽公式可横向滚动。启用 `--images off` 时，浏览器仍使用 MathML 排版公式。
+math-core 将公式转为 MathML。浏览器使用内嵌的 STIX Two Math 字体，括号随矩阵或分段函数的高度伸缩。宽公式会利用正文两侧的空白，超出可用宽度时可在公式内横向滚动。启用 `--images off` 时，浏览器仍使用 MathML 排版公式。
 
 ## 图片
 

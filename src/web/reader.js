@@ -13,7 +13,10 @@ const chunks = [...article.children];
 const blocks = []; // Sparse, keyed by document-wide block ID.
 const mounted = new Set(), nearby = new Set([0]), pending = new Map();
 const selection = window.getSelection();
-const headings = [], anchors = new Map(), names = new Map();
+const headings = [];
+const anchors = new Map(Object.entries(JSON.parse(article.dataset.anchors)));
+const names = new Map();
+for (const [name, block] of anchors) names.set(block, name);
 const totalBlocks = chunks.reduce((sum, section) => sum + +section.dataset.count, 0);
 let virtual = false, pendingG = false;
 
@@ -309,7 +312,7 @@ function reset() {
 }
 
 let navigation = 0, generation = 0, keysPending = 0, keyQueue = Promise.resolve();
-async function jump(i, remember = false, interaction = performance.now()) {
+async function jump(i, remember = false, interaction = performance.now(), fragment = "") {
   const token = ++navigation;
   if (!blocks[i] && !await ensure(i)) return;
   if (token !== navigation) return;
@@ -317,7 +320,7 @@ async function jump(i, remember = false, interaction = performance.now()) {
     const from = currentVisible() ? blocks[current] : visibleBlock();
     history.replaceState({block: from ? +from.dataset.id : current, offset: from?.getBoundingClientRect().top}, "");
     const hash = names.get(i);
-    history.pushState({block: i}, "", hash ? "#" + encodeURIComponent(hash) : location.pathname);
+    history.pushState({block: i}, "", fragment || (hash ? "#" + encodeURIComponent(hash) : location.pathname));
   }
   reset();
   caret = null;
@@ -331,10 +334,6 @@ const outline = $("#outline");
 const parents = [];
 for (const button of [...outline.children]) {
   const i = +button.dataset.id;
-  if (button.dataset.anchor) {
-    anchors.set(button.dataset.anchor, i);
-    names.set(i, button.dataset.anchor);
-  }
   button.onclick = () => {
     if (narrow.matches) showOutline(false);
     jump(i, true);
@@ -379,21 +378,57 @@ function setOutline(open) {
 }
 toggleOutline.hidden = !headings.length;
 
-function showOutline(open) {
-  if (!headings.length) return;
-  if (!narrow.matches) desktopOutline = open;
+function reflow(change) {
   const pos = readingPosition();
-  if (!open && toc.contains(document.activeElement)) toggleOutline.focus({preventScroll: true});
-  setOutline(open);
+  change();
   // Preserve the visible passage through line wrapping. The scroll event
   // from this correction must not become a new reading position.
-  if (pos && !narrow.matches) {
+  if (pos) {
     const rect = blocks[pos.block].getBoundingClientRect();
     const fraction = Math.max(0, (90 - pos.top) / Math.max(1, pos.height));
     scrollBy(0, rect.top - pos.top + fraction * (rect.height - pos.height));
     lastPosition = readingPosition();
   }
   refreshOutline();
+}
+function showOutline(open) {
+  if (!headings.length) return;
+  if (!narrow.matches) desktopOutline = open;
+  if (!open && toc.contains(document.activeElement)) toggleOutline.focus({preventScroll: true});
+  if (narrow.matches) setOutline(open);
+  else reflow(() => setOutline(open));
+}
+
+const widthPanel = $("#width-panel"), lineWidth = $("#line-width");
+function setWidth(width) {
+  document.documentElement.dataset.width = width;
+  article.style.setProperty("--line-width", width);
+  lineWidth.value = width || lineWidth.max;
+  const label = width ? width + " em" : "全宽";
+  $("#width-value").value = label;
+  lineWidth.setAttribute("aria-valuetext", label);
+  for (const button of widthPanel.querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", +button.dataset.width === width);
+  }
+}
+setWidth(+document.documentElement.dataset.width);
+let widthWrite = Promise.resolve();
+function saveWidth() {
+  const body = document.documentElement.dataset.width;
+  widthWrite = widthWrite.then(async () => {
+    const response = await fetch("width", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body, keepalive: true
+    });
+    if (!response.ok) throw Error();
+  }).catch(() => message("无法保存阅读宽度"));
+}
+lineWidth.oninput = () => reflow(() => setWidth(lineWidth.value === lineWidth.max ? 0 : +lineWidth.value));
+lineWidth.onchange = saveWidth;
+for (const button of widthPanel.querySelectorAll("button")) {
+  button.onclick = () => {
+    reflow(() => setWidth(+button.dataset.width));
+    saveWidth();
+  };
 }
 toggleOutline.onmousedown = event => event.preventDefault();
 toggleOutline.onclick = () => showOutline(toc.hidden);
@@ -417,7 +452,7 @@ article.addEventListener("click", event => {
   const link = event.target.closest("a[data-target]");
   if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
   event.preventDefault();
-  jump(+link.dataset.target, true);
+  jump(+link.dataset.target, true, performance.now(), link.hash);
 });
 async function restoreLocation(state) {
   let id = state?.block;
@@ -885,6 +920,7 @@ function cancelMotions() {
 document.addEventListener("pointerdown", cancelMotions, true);
 
 document.addEventListener("keydown", async event => {
+  if (widthPanel.matches(":popover-open")) return;
   if ((virtual || keysPending) && (event.ctrlKey || event.metaKey) && !event.altKey &&
       !event.shiftKey && event.key.toLowerCase() === "c") {
     event.preventDefault();

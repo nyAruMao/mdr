@@ -528,6 +528,22 @@ fn render_events(s: &Session, events: Vec<Event<'static>>, cfg: Config, in_cell:
     let mut stack = vec![];
     while let Some(e) = events.next() {
         match e {
+            Event::FootnoteReference(ref label)
+            | Event::Start(Tag::FootnoteDefinition(ref label)) => {
+                let definition = matches!(e, Event::Start(_));
+                let (marker, href) = s.doc.note_marker(label, definition);
+                let old = lines.style.clone();
+                if let Some(href) = href {
+                    lines.style.link = Some(href.into());
+                    lines.style.attrs |= CYAN | UNDER;
+                }
+                lines.text(&marker);
+                lines.style = old;
+                if definition {
+                    lines.text(" ");
+                }
+            }
+            Event::End(TagEnd::FootnoteDefinition) => lines.flush(),
             Event::Start(Tag::CodeBlock(kind)) => {
                 let (lang, source) = crate::code::block(kind, &mut events);
                 lines.code(&lang, &source);

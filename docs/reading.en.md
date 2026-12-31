@@ -44,7 +44,11 @@ Full-screen mode uses SGR mouse reporting. Scroll the wheel to move three lines 
 
 ## Browser
 
-Run `mdr demo.md --html` to manage the browser server from the command line. The server listens on a temporary port on `127.0.0.1`. Add `--no-open` to print the URL without launching a browser. Keep the process running while you read. Press Ctrl-C in the terminal to stop it.
+Run `mdr demo.md --html` to open the browser and return to the shell. You can close the terminal. The local server exits a few seconds after you close the last reader tab.
+
+Use `--html --no-open` to print the local URL and keep the server in the foreground. Press Ctrl-C to stop it.
+
+The width button next to the theme switch opens **阅读宽度**. Choose standard (33 em), wide (41 em), or full width. The slider adjusts the column from 24 to 60 em, with full width at the far right. One em equals the body text size. The reader remembers your choice across books and restarts.
 
 The outline starts closed. Press `t` or click the sidebar button at the top left to toggle it. Click an arrow to fold or expand a section, or a heading to jump to it. On narrow screens, selecting a heading or pressing Esc closes the outline.
 
@@ -56,7 +60,11 @@ An underlined link jumps within the document. **→** opens another Markdown fil
 
 Relative links open `.md` and `.markdown` files under the starting file's directory. Each document loads when you follow its link and has its own outline and image paths. For example, [the installation section](../README.en.md#install) links to a heading in another file.
 
-Headings can use explicit IDs such as `## Equations {#formulas}`. Otherwise the reader lowercases the heading text and replaces spaces with hyphens. Duplicate IDs get numeric suffixes. Native footnote navigation is not yet supported.
+Headings get lowercase IDs with spaces replaced by hyphens. Give a heading or paragraph an explicit ID with `{#id}`. For example, `[Example 1](#ex-1)` jumps to `**Example 1.** Text. {#ex-1}`. Only headings appear in the outline. Duplicate IDs get numeric suffixes.
+
+An empty `<a id="ex-1"></a>` or `<a name="ex-1"></a>` at the start of a paragraph targets that paragraph. On its own, it targets the next block.
+
+Pair `Text[^source]` with a separate paragraph starting with `[^source]:`. Follow the superscript to the note and the number in brackets back to its first reference. Notes are numbered in order of first use.
 
 ## Reading progress
 

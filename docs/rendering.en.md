@@ -24,7 +24,7 @@ Complex display math can use transparent PNGs rendered by latex-rust with STIX T
 
 ### Browser math
 
-math-core converts formulas to MathML. The browser uses the bundled STIX Two Math font to stretch delimiters around matrices and piecewise functions. Wide formulas scroll horizontally. The browser still renders MathML with `--images off`.
+math-core converts formulas to MathML. The browser uses the bundled STIX Two Math font to stretch delimiters around matrices and piecewise functions. Wide formulas use the space on either side of the text column. If a formula exceeds the available width, scroll horizontally within it. The browser still renders MathML with `--images off`.
 
 ## Images
 
