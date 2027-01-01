@@ -55,6 +55,9 @@ The reader loads the source and [indexes](../src/document.rs) top-level blocks, 
 | Browser chunk | Up to 64 blocks, split earlier around 16 KiB |
 | Unicode and MathML formulas | 128 entries shared between views |
 | Formula images | 32 entries |
+| [Search](../src/search.rs) | Last query per document and cumulative counts for matching blocks |
+
+Submitting a search scans plain paragraphs directly and extracts text from formatted blocks using the clipboard logic. Only a destination block needs character offsets. The browser submits the query in a same-origin JSON POST and receives one hit and the total count.
 
 The browser loads the outline and first chunk, fetches nearby chunks as you scroll, and replaces distant chunks with placeholders of the same height. Responses use `Cache-Control: no-store`. Plain output processes the entire document.
 

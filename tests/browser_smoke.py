@@ -11,6 +11,8 @@ import subprocess
 import json
 import signal
 import sys
+import runpy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import terminal_smoke
@@ -43,6 +45,22 @@ def reader(path, *args, state=None):
         isolated.cleanup()
 
 
+def kitty_activation(pid, request):
+    # Exercise the real watcher and private peer credentials. Only the
+    # compositor callback is simulated. No Kitty configuration is read.
+    def issue(deliver):
+        deliver("test-token")
+        return True
+
+    kitty = SimpleNamespace(run_with_activation_token=issue)
+    with patch.dict(sys.modules, {"kitty.fast_data_types": kitty}):
+        watcher = runpy.run_path(str(ROOT / "integrations/kitty/mdr.py"))["on_set_user_var"]
+    child = SimpleNamespace(foreground_processes=[{"pid": pid}])
+    window = SimpleNamespace(is_focused=True, child=child)
+    watcher(SimpleNamespace(active_window=window), window,
+            {"key": "mdr_activation", "value": request})
+
+
 def check_terminal_launch(browser):
     # Capture the system opener argument instead of launching the desktop browser.
     root = Path(os.environ["XDG_RUNTIME_DIR"])
@@ -50,8 +68,6 @@ def check_terminal_launch(browser):
     doc.write_text("# Start\n\n" + "alpha beta\n\n" * 130 + "## Destination\n\nlast")
     opened = root / "opened"
     opener = root / ("open" if sys.platform == "darwin" else "xdg-open")
-    opener.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$XDG_RUNTIME_DIR/opened"\n')
-    opener.chmod(0o700)
 
     def url(index):
         deadline = monotonic() + 3
@@ -66,47 +82,60 @@ def check_terminal_launch(browser):
     page = browser.new_page()
     page.set_default_timeout(3000)
     state = root / "launch-state"
-    env = dict(PATH=f"{root}:{os.environ['PATH']}")
-    with patch.dict(os.environ, **env), terminal_smoke.reader(doc, state=state) as frame:
-        terminal = json.loads(subprocess.check_output([BIN, "--sessions"]))
-        assert len(terminal) == 1
-        sid = terminal[0]["session_id"]
+    env = dict(PATH=f"{root}:{os.environ['PATH']}", XDG_ACTIVATION_TOKEN="test-token")
+    # An opener that fails immediately must leave the CLI, selection and
+    # terminal modes usable, with no new reader left in the background.
+    opener.write_text("#!/bin/sh\nexit 7\n")
+    opener.chmod(0o700)
+    with patch.dict(os.environ, **env), terminal_smoke.reader(doc, "--no-progress") as frame:
+        frame(b"jjwv")
+        failure = frame(b"O")
+        assert b"opener failed" in failure, failure[-150:]
+        assert read_selection()["text"] == "b"
+        assert len(terminal_smoke.query("--sessions")) == 1
+        frame(b"\033")
+    opener.write_text("""#!/bin/sh
+test "$XDG_ACTIVATION_TOKEN" = "test-token" || exit 9
+printf '%s\\n' "$1" >> "$XDG_RUNTIME_DIR/opened"
+""")
+    activation = {}
+    if sys.platform == "linux":
+        activation = dict(activation=kitty_activation, report_column=5)
+    launch_env = dict(env, XDG_ACTIVATION_TOKEN="old-token") if activation else env
+    with patch.dict(os.environ, **launch_env), terminal_smoke.reader(
+            doc, state=state, exit_key=b"O", **activation) as frame:
+        [terminal] = terminal_smoke.query("--sessions")
+        sid = terminal["session_id"]
         frame(b"jjwv")
         assert read_selection(sid)["text"] == "b"
         assert b"TOC" in frame(b"tj")
-        frame(b"O")
-        first = url(0)
-        assert first.endswith("?block=131")
-        # Multiple sessions require an ID even with only one live selection.
-        sessions = terminal_smoke.query("--sessions")
-        assert len(sessions) == 2 and sum(bool(s["selection_id"]) for s in sessions) == 1
+    first = url(0)
+    assert first.endswith("?block=131")
+    [session] = terminal_smoke.query("--sessions")
+    assert session["view"] == "html" and session["session_id"] != sid
+    assert read_selection(sid) is None
+    [record] = (state / "mdr/progress").glob("*.json")
+    assert json.loads(record.read_bytes())["location"]["block"] == 1  # preview was not a movement
+    page.goto(first)
+    page.locator('.block.active[data-id="131"]').wait_for()
+    page.keyboard.press("V")
+    page.wait_for_selector("#identifier.live")
+    web = page.locator("#identifier").get_attribute("data-session")
+    assert web != sid and read_selection(web)["text"] == "Destination"
+    # The browser stays available across a new CLI session and reload.
+    page.reload()
+    page.evaluate("() => keyQueue")
+    with terminal_smoke.reader(doc, state=state) as frame:
+        frame(b"v")
+        assert len(terminal_smoke.query("--sessions")) == 2
         ambiguous = subprocess.run([BIN, "--selection"], capture_output=True, text=True)
         assert ambiguous.returncode == 1 and not ambiguous.stdout
         assert "Multiple readers open" in ambiguous.stderr
-        assert read_selection(sid)["text"] == "b"
-        page.goto(first)
-        page.locator('.block.active[data-id="131"]').wait_for()
-        page.keyboard.press("V")
-        page.wait_for_selector("#identifier.live")
-        web = page.locator("#identifier").get_attribute("data-session")
-        assert web != sid and read_selection(web)["text"] == "Destination"
-        assert read_selection(sid)["text"] == "b"
-        frame(b"tO")
-        assert url(1) == first.split("?")[0] + "?block=1"
-        assert len(json.loads(subprocess.check_output([BIN, "--sessions"]))) == 2
-        second = browser.new_page()
-        second.goto(url(1))
-        second.locator('.block.active[data-id="1"]').wait_for()
-        page.close()
-        page = second
-        page.reload()
-        page.evaluate("() => keyQueue")
-        # Save a newer browser movement before the terminal flushes on exit.
-        frame(b"\033jj")
+        frame(b"\033")
+        frame(b"jj")
         page.keyboard.press("G")
         page.locator('.block.active[data-id="132"]').wait_for()
         page.evaluate("() => flushPosition()")
-    [record] = (state / "mdr/progress").glob("*.json")
     assert json.loads(record.read_bytes())["location"]["block"] == 132
     assert page.request.get(first.split("?")[0] + "chunk/1").ok
     page.keyboard.press("V")
@@ -130,20 +159,25 @@ def check_terminal_launch(browser):
     linked.write_text("[back](../launch.md)\n\n" + "original\n\n" * 150)
     doc.write_text("[other](nested/other.md)")
     with patch.dict(os.environ, **env), terminal_smoke.reader(
-            doc, "--no-progress", "--images", "off", hangup=True) as frame:
+            doc, "--no-progress", "--images", "off", exit_key=b"O") as frame:
         frame(b"\r")
         linked.write_text("edited")
-        frame(b"O")
-        other = url(2)
-        assert other.split("?")[0] != first.split("?")[0]
-        tab = browser.new_page()
-        tab.goto(other)
-        assert tab.locator("article").get_attribute("data-progress") == "off"
-        assert tab.locator("article").get_attribute("data-images") == "off"
-        assert "original" in tab.request.get(other.split("?")[0] + "chunk/1").text()
-        frame(b"\x0f")
+        frame(b"G")
+    other = url(1)
+    assert other.endswith("?block=150")
+    assert other.split("?")[0] != first.split("?")[0]
+    tab = browser.new_page()
+    tab.goto(other)
+    tab.locator('.block.active[data-id="150"]').wait_for()
+    assert tab.locator("article").get_attribute("data-progress") == "off"
+    assert tab.locator("article").get_attribute("data-images") == "off"
+    assert "original" in tab.request.get(other.split("?")[0] + "chunk/1").text()
     tab.reload()
     assert tab.locator(".filename").inner_text() == linked.name
+    tab.evaluate("() => keyQueue")
+    tab.keyboard.press("g")
+    tab.keyboard.press("g")
+    tab.locator('.block.active[data-id="0"]').wait_for()
     tab.locator("a[data-file]").click()
     tab.wait_for_url("**/doc/*/")
     assert tab.locator(".filename").inner_text() == doc.name
@@ -169,14 +203,14 @@ def check_terminal_launch(browser):
         assert read_selection()["text"] == "CommonMark"
         frame(b"\033")
         frame(mouse(0, 6, 1) + mouse(0, 6, 1, True))
-        assert url(3) == "https://spec.commonmark.org/"
+        assert url(2) == "https://spec.commonmark.org/"
         frame(b"\r")
-        assert url(4) == "https://spec.commonmark.org/"
+        assert url(3) == "https://spec.commonmark.org/"
         frame(b"\t\t\r")
-        assert url(5) == "https://sw.kovidgoyal.net/kitty/graphics-protocol/"
+        assert url(4) == "https://sw.kovidgoyal.net/kitty/graphics-protocol/"
         frame(mouse(0, 1, 3) + mouse(0, 1, 3, True))
         frame(b"\r")
-    assert len(opened.read_text().splitlines()) == 6
+    assert len(opened.read_text().splitlines()) == 5
     assert not json.loads(subprocess.check_output([BIN, "--sessions"]))
 
 
@@ -231,6 +265,139 @@ with open(os.path.join(os.environ['XDG_STATE_HOME'], 'urls'), 'a') as f:
     while terminal_smoke.query("--sessions"):
         assert monotonic() < deadline, "--html reader outlived its last tab"
         sleep(0.1)
+
+
+def check_search(browser):
+    doc = Path(os.environ["XDG_RUNTIME_DIR"]) / "find.md"
+    doc.write_text("# 起点\n\n" + "paragraph\n\n" * 1600 +
+                   "👩‍💻甲 **中文**[书](https://example.org/hidden-target) hit HIT\n\n" +
+                   "题目 $x^2$ ![说明文字](absent.png) 后文\n\n" +
+                   "|名称|链接|\n|---|---|\n|item|末尾 HIT|\n\n" +
+                   "~~~rs\n" + "let a = 1;\n" * 125 + "let end = \"TallNeedle\";\n~~~")
+    with reader(doc, "--images", "off") as (url, sid):
+        page = browser.new_page(viewport={"width": 1050, "height": 660})
+        page.set_default_timeout(4500)
+        requests, errors = [], []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("request", lambda r: requests.append(r.url))
+        page.goto(url)
+        page.evaluate("() => keyQueue")
+        assert page.locator('.block[data-id="1601"]').count() == 0
+
+        def find(query, key="/"):
+            page.keyboard.press(key)
+            page.locator("#find-query:focus").fill(query)
+            page.keyboard.press("Enter")
+            page.evaluate("() => keyQueue")
+
+        def count(n):
+            page.wait_for_function("n => document.getElementById('find-count').textContent === n", arg=n)
+
+        def marked():
+            return page.evaluate("() => [...CSS.highlights.get('found')][0].toString()")
+
+        def active():
+            return int(page.locator(".block.active").get_attribute("data-id"))
+
+        find("中文书", "Control+f")
+        count("1 / 1")
+        assert active() == 1601 and marked() == "中文书"
+        assert page.locator(".block").count() < 400
+        assert not any(q.endswith("chunk/15") for q in requests)
+        assert read_selection(sid) is None
+        assert not page.evaluate("() => !!getSelection().toString()")
+        page.locator('.block[data-id="1599"]').wait_for(state="attached")
+        assert page.evaluate("() => currentVisible()")
+        # Revisiting a previously evicted chunk restores the highlight
+        # without taking focus or making the old hit a live selection.
+        page.keyboard.press("g")
+        page.keyboard.press("g")
+        page.locator('.block.active[data-id="0"]').wait_for()
+        page.locator('.block[data-id="1601"]').wait_for(state="detached")
+        page.keyboard.press("Backspace")
+        page.locator('.block.active[data-id="1601"]').wait_for()
+        assert marked() == "中文书"
+        page.keyboard.press("n")
+        page.evaluate("() => keyQueue")
+        page.keyboard.press("v")
+        page.wait_for_selector("#identifier.live")
+        assert read_selection(sid)["text"] == "中"
+        page.keyboard.press("Escape")
+        page.keyboard.press("Escape")
+        assert page.locator("#find-bar").is_hidden()
+        assert not page.evaluate("() => CSS.highlights.has('found')")
+        page.keyboard.press("Backspace")
+        page.locator('.block.active[data-id="0"]').wait_for()
+        find("hit")
+        count("1 / 3")
+        assert marked() == "hit" and read_selection(sid) is None
+        page.keyboard.press("n")
+        count("2 / 3")
+        assert marked() == "HIT" and active() == 1601
+        page.keyboard.press("Enter")
+        count("3 / 3")
+        assert active() == 1603 and marked() == "HIT"
+        page.keyboard.press("n")
+        count("1 / 3")
+        page.keyboard.press("N")
+        count("3 / 3")
+        page.keyboard.press("Shift+Enter")
+        count("2 / 3")
+        page.locator("#find-next").click()
+        count("3 / 3")
+        page.locator("#find-prev").click()
+        count("2 / 3")
+        page.locator("#find-close").click()
+        page.keyboard.press("g")
+        page.keyboard.press("g")
+        page.locator('.block.active[data-id="0"]').wait_for()
+        find("HIT", "?")
+        count("3 / 3")
+        page.keyboard.press("n")
+        count("2 / 3")
+        find("hidden-target")
+        count("无结果")
+        assert active() == 1601 and read_selection(sid) is None
+        find("x^2")
+        assert page.locator(".formula.found-object").count() == 1
+        find("说明文字")
+        assert page.locator("[data-alt].found-object").count() == 1
+        find("后文")
+        assert active() == 1602 and marked() == "后文"
+        find("TallNeedle")
+        assert active() == 1604 and marked() == "TallNeedle"
+        y = page.evaluate("() => [...CSS.highlights.get('found')][0].getBoundingClientRect().top")
+        assert 70 < y < 580, y
+        page.keyboard.press("Escape")
+        page.set_viewport_size({"width": 330, "height": 550})
+        page.locator("#find-toggle").click()
+        assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+        page.locator("#find-query").fill("起点")
+        page.locator("#find-next").click()
+        count("1 / 1")
+        assert marked() == "起点"
+        page.keyboard.press("Escape")
+        # A late search response cannot undo an Escape or a newer motion.
+        page.evaluate("""() => {
+            const real = window.fetch;
+            window.fetch = (...args) => {
+                const response = real(...args);
+                if (args[0] !== 'search') return response;
+                return new Promise(resolve => { window.releaseFind = () => resolve(response); });
+            };
+        }""")
+        page.keyboard.press("/")
+        page.locator("#find-query").fill("TallNeedle")
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => !!window.releaseFind")
+        page.keyboard.press("Escape")
+        page.evaluate("() => window.releaseFind()")
+        page.wait_for_timeout(160)
+        assert active() == 0 and page.locator("#find-bar").is_hidden()
+        assert not any("TallNeedle" in q or "search?" in q for q in requests)
+        assert page.request.post(url + "search", data={"query": "hit"}).status == 403
+        assert not errors, errors
+        page.close()
 
 
 def check_local_links(browser):
@@ -877,6 +1044,7 @@ def check():
         browser = playwright.chromium.launch(executable_path=shutil.which("chromium"), chromium_sandbox=True)
         check_terminal_launch(browser)
         check_html_launch(browser)
+        check_search(browser)
         check_local_links(browser)
         check_anchors(browser)
         check_progress(browser)

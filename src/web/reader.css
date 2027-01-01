@@ -29,6 +29,19 @@ header { top: 0; height: var(--bar); border-bottom: 1px solid var(--rule); gap: 
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 #identifier { flex: none; font: 13px ui-monospace, monospace; color: var(--muted); border: 1px solid var(--rule) }
 #identifier.live { background: var(--wash); color: var(--accent) }
+header:has(#find-bar:not([hidden])) :is(.filename, #find-toggle) { display: none }
+#find-bar { display: flex; align-items: center; margin-inline: auto; padding: 2px 3px 2px 12px;
+  min-width: 0; width: min(100%, 540px); border: 1px solid var(--rule); border-radius: 10px;
+  background: var(--bg); gap: 2px }
+#find-bar:focus-within { border-color: var(--accent) }
+#find-bar label { display: flex; color: var(--accent); margin-right: 6px }
+#find-bar button { padding: 7px; flex: none }
+#find-query { min-width: 0; flex: 1; font: inherit; color: var(--ink); background: transparent;
+  outline: none; border: none; padding: 4px 0 }
+#find-count { font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 13px; margin-inline: 5px }
+#find-close { border-left: 1px solid var(--rule); border-radius: 0 7px 7px 0 }
+::highlight(found) { background: #ffcf63; color: #21251f }
+.found-object { outline: 2px solid #d49624; outline-offset: 2px }
 #width-panel { position: fixed; inset: calc(var(--bar) + 8px) clamp(12px,4vw,70px) auto auto;
   width: min(268px, 100vw - 24px); margin: 0; padding: 16px; color: var(--ink);
   background: var(--paper); border: 1px solid var(--rule); border-radius: 10px;
@@ -194,6 +207,9 @@ kbd { font-size: 12px; padding: 2px 6px; color: var(--ink) }
 #tools { display: flex; gap: 12px; align-items: center }
 #tools strong, output { color: var(--accent) }
 @media (max-width: 850px) {
+  header:has(#find-bar:not([hidden])) > :not(#find-bar, progress) { display: none }
+  #find-bar { width: 100% }
+  #find-query { font-size: 16px }
   main { display: block; padding-block: 96px 72px }
   #hint span { display: none }
   nav { position: fixed; z-index: 3; top: calc(var(--bar) + 8px); left: 12px;
@@ -206,6 +222,9 @@ kbd { font-size: 12px; padding: 2px 6px; color: var(--ink) }
 }
 @media (max-width: 520px) {
   header { padding-inline: 10px }
+  header > button:not(#identifier) { padding-inline: 6px }
+  #find-bar { padding-left: 7px }
+  #find-bar button { padding: 6px 4px }
   .brand { display: none }
   .filename { border: 0; padding: 0; margin-left: 4px }
   footer { padding-inline: 10px }

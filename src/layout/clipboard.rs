@@ -45,7 +45,7 @@ impl Literal {
     pub(super) fn raw(&self) -> &str {
         &self.0.raw
     }
-    fn clipboard(&self) -> &str {
+    pub(super) fn clipboard(&self) -> &str {
         self.0.alt.as_deref().unwrap_or(self.raw())
     }
 }

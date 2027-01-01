@@ -31,7 +31,7 @@ impl Screen {
             events,
         };
         let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?1049h\x1b[?25l")?;
+        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?2004h")?;
         if mouse {
             // Button + drag reporting, SGR coordinates. No idle motion events.
             out.write_all(b"\x1b[?1002h\x1b[?1006h")?;
@@ -105,7 +105,7 @@ impl Drop for Screen {
         if self.mouse {
             let _ = out.write_all(b"\x1b[?1006l\x1b[?1002l");
         }
-        let _ = out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = out.write_all(b"\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l");
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
     }

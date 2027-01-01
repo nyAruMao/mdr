@@ -1,58 +1,17 @@
 //! A terminal-launched reader owns its snapshot and outlives the launching PTY.
-use crate::{STOP, links::Document, session::Session};
-use anyhow::{Result, ensure};
+use crate::STOP;
+use anyhow::{Context, Result, ensure};
 use std::{
     env,
     io::{self, BufRead, BufReader, Write},
     os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, Weak, atomic::Ordering},
+    sync::{Arc, Mutex, atomic::Ordering},
     thread,
     time::{Duration, Instant},
 };
 use tiny_http::Request;
-
-#[derive(Default)]
-pub struct Launcher {
-    readers: Vec<Browser>,
-}
-
-struct Browser {
-    document: Weak<Document>,
-    url: String,
-    waiter: thread::JoinHandle<()>,
-}
-
-impl Launcher {
-    pub fn open(&mut self, source: &Session, block: usize, images: bool) -> Result<()> {
-        // A linked file can be evicted and reopened with the same number
-        // but different contents. Only reuse the exact snapshot.
-        self.readers
-            .retain(|b| !b.waiter.is_finished() && b.document.strong_count() > 0);
-        let document = Arc::downgrade(&source.file);
-        let browser = match self.readers.iter().find(|b| b.document.ptr_eq(&document)) {
-            Some(browser) => browser,
-            None => {
-                let (url, waiter) = launch(
-                    &source.path,
-                    &source.library.root,
-                    source.doc.text(),
-                    images,
-                    source.progress.is_some(),
-                )?;
-                self.readers.push(Browser {
-                    document,
-                    url,
-                    waiter,
-                });
-                self.readers.last().unwrap()
-            }
-        };
-        open_browser(&format!("{}?block={block}", browser.url))?;
-        Ok(())
-    }
-}
 
 // Both --html and O wait for the server URL before opening the browser.
 pub fn launch(
@@ -61,10 +20,14 @@ pub fn launch(
     text: &str,
     images: bool,
     progress: bool,
-) -> Result<(String, thread::JoinHandle<()>)> {
+    block: Option<usize>,
+) -> Result<()> {
     let mut cmd = Command::new(env::current_exe()?);
     cmd.args(["--html", "--no-open", "--browser-root"])
         .arg(root)
+        // Activation belongs to the opener only, never the HTTP service.
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -76,22 +39,45 @@ pub fn launch(
     }
     cmd.arg("--").arg(path);
     let mut child = spawn_detached(&mut cmd)?;
-    let mut input = child.stdin.take().unwrap();
-    let output = child.stdout.take().unwrap();
-    // Reap the child if the terminal outlives it. Dropping this handle
-    // detaches the waiter and leaves the browser process running.
-    let waiter = thread::spawn(move || {
+    let result = start_reader(&mut child, text, block);
+    if result.is_err() {
+        // Do not leave failed handoffs serving an unread snapshot for 90 s.
+        // SAFETY: the un-reaped child still owns this PID.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
         let _ = child.wait();
-    });
-    input.write_all(text.as_bytes())?;
-    drop(input);
+    }
+    // On success the foreground reader exits. The server owns its lifetime.
+    result
+}
+
+fn start_reader(child: &mut Child, text: &str, block: Option<usize>) -> Result<()> {
+    child.stdin.take().unwrap().write_all(text.as_bytes())?;
     let mut url = String::new();
-    BufReader::new(output).read_line(&mut url)?;
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut url)?;
     ensure!(
         url.starts_with("http://127.0.0.1:"),
         "Browser reader failed to start"
     );
-    Ok((url.trim_end().to_owned(), waiter))
+    let mut url = url.trim_end().to_owned();
+    let token = if let Some(block) = block {
+        url.push_str(&format!("?block={block}"));
+        super::activation::kitty()
+    } else {
+        writeln!(io::stdout(), "{url}")?;
+        None
+    };
+    let mut opener = spawn_opener(&url, token).context("could not open browser")?;
+    // Desktop dispatchers normally return immediately. Some xdg-open
+    // implementations exec the browser itself and live as long as its window.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if let Some(status) = opener.try_wait()? {
+            ensure!(status.success(), "Browser opener failed ({status})");
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 // The opener also needs its own session. A terminal can deliver SIGHUP
@@ -109,19 +95,27 @@ fn spawn_detached(cmd: &mut Command) -> io::Result<Child> {
     cmd.spawn()
 }
 
-pub fn open_browser(url: &str) -> io::Result<()> {
+fn spawn_opener(url: &str, token: Option<String>) -> io::Result<Child> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
-    let mut child = spawn_detached(
-        Command::new(opener)
+    let mut command = Command::new(opener);
+    if let Some(token) = token {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    spawn_detached(
+        command
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
-    )?;
+    )
+}
+
+pub fn open_browser(url: &str) -> io::Result<()> {
+    let mut child = spawn_opener(url, None)?;
     thread::spawn(move || child.wait());
     Ok(())
 }

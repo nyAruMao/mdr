@@ -2,6 +2,7 @@
 mod clipboard;
 mod panel;
 mod position;
+mod search;
 mod table;
 
 use crate::{
@@ -14,6 +15,7 @@ use crate::{
 use clipboard::Literal;
 pub use position::Location;
 use pulldown_cmark::{Event, Tag, TagEnd};
+pub use search::{Mark, mark, source_at};
 use std::{
     fmt::Write,
     io::{self, Write as IoWrite},
@@ -75,10 +77,30 @@ const INVERT: u16 = 64;
 const WEB: u16 = 128;
 const FILE: u16 = 256;
 const DECORATION: u16 = 512;
+// Layout-only text which remains selectable, e.g. a table's grid lines.
+const GENERATED: u16 = 1024;
+const FOUND: u16 = 2048;
+const MATCH_COLOR: &str = "\x1b[38;2;33;37;31;48;2;255;207;99m";
+
+#[derive(Clone, Copy)]
+pub enum Highlight {
+    Selected((usize, usize)),
+    Found((usize, usize)),
+}
+impl Highlight {
+    fn covers(self, x: usize) -> bool {
+        let (lo, hi) = match self {
+            Self::Selected(range) | Self::Found(range) => range,
+        };
+        (lo..=hi).contains(&x)
+    }
+}
 
 #[derive(Default, Clone, PartialEq)]
 struct Style {
     attrs: u16,
+    // Wrapped table cells interleave on screen. Retain their reading order.
+    cell: u32,
     math: math::Format,
     // Keep one identity across the styles, rows and wraps of a formula.
     object: Option<Literal>,
@@ -227,11 +249,16 @@ impl Row {
             .chain(self.graphic.iter().filter_map(|g| g.link.clone()))
             .filter(|s| s.starts_with('#') || external(s) || relative(s).is_some())
     }
-    pub fn draw(&self, out: &mut String, style: bool, highlight: Option<(usize, usize)>) {
+    pub fn draw(&self, out: &mut String, style: bool, highlight: Option<Highlight>) {
         out.push_str(self.margin.text());
         if self.graphic.is_some() {
             if style && highlight.is_some() {
-                out.push_str("\x1b[7m \x1b[0m");
+                out.push_str(if matches!(highlight, Some(Highlight::Found(_))) {
+                    MATCH_COLOR
+                } else {
+                    "\x1b[7m"
+                });
+                out.push_str(" \x1b[0m");
             }
             return;
         }
@@ -246,8 +273,12 @@ impl Row {
         let mut link = None;
         for (x, g, run) in self.cells() {
             let mut flags = if style { run.attrs } else { 0 };
-            if highlight.is_some_and(|(a, b)| x >= a && x <= b) {
-                flags |= INVERT
+            if let Some(mark) = highlight.filter(|h| h.covers(x)) {
+                if style && matches!(mark, Highlight::Found(_)) {
+                    flags = flags & (BOLD | EM | UNDER | STRIKE) | FOUND;
+                } else {
+                    flags |= INVERT;
+                }
             }
             let target = run.link.as_deref().filter(|href| style && external(href));
             if link != target {
@@ -277,6 +308,9 @@ impl Row {
                     if flags & flag != 0 {
                         write!(out, "\x1b[{seq}m").unwrap();
                     }
+                }
+                if flags & FOUND != 0 {
+                    out.push_str(MATCH_COLOR);
                 }
                 active = flags;
             }
@@ -410,13 +444,18 @@ impl Lines {
             && row.runs.last().and_then(|r| r.style.link.as_ref()) == Some(href)
             && row.width + row.inset() + width <= self.cfg.width
         {
-            row.append(&suffix, width, if marker { &style } else { &self.style });
+            let mut plain = self.style.clone();
+            plain.attrs |= GENERATED;
+            row.append(&suffix, width, if marker { &style } else { &plain });
         } else if !marker {
+            let old = self.style.attrs;
+            self.style.attrs |= GENERATED;
             self.text(if self.current.runs.is_empty() {
                 suffix.trim_start()
             } else {
                 &suffix
             });
+            self.style.attrs = old;
         } else if !self.current.runs.is_empty() && self.current.width + width <= self.width() {
             self.current.append(&suffix, width, &style);
         }

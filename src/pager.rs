@@ -1,5 +1,6 @@
 //! Terminal viewport. A position is always relative to one document block,
 //! so jumping or dragging across evicted layouts does not pin the entire range.
+mod find;
 mod keys;
 mod toc;
 use crate::{
@@ -64,6 +65,7 @@ struct Pager {
     history: VecDeque<(usize, Point, Point)>,
     future: Vec<(usize, Point, Point)>,
     toc: Option<toc::Outline>,
+    find: find::Find,
     choice: Option<usize>,
     message: String,
     pending_g: bool,
@@ -85,6 +87,7 @@ impl Pager {
             history: VecDeque::new(),
             future: vec![],
             toc: None,
+            find: find::Find::default(),
             choice: None,
             message: String::new(),
             pending_g: false,
@@ -320,6 +323,7 @@ impl Pager {
         self.anchor = None;
         self.choice = None;
         if self.s.number != dest.number {
+            self.find = find::Find::default();
             self.flush_progress();
             self.clear();
             self.cache.clear();
@@ -415,6 +419,7 @@ impl Pager {
         self.cursor = self.resolve(location);
         self.goal = self.cursor.col;
         self.top = self.advance(self.cursor, false, cfg.height / 3);
+        self.reflow_match();
     }
     fn action(&mut self, action: Action) -> bool {
         use Action::*;
@@ -425,6 +430,10 @@ impl Pager {
         }
         if action == Quit {
             return false;
+        }
+        if let Find { backwards } = action {
+            self.begin_search(backwards);
+            return true;
         }
         if let Some(outline) = self.toc {
             self.toc_action(action, outline.index);
@@ -440,7 +449,9 @@ impl Pager {
             Tab if self.anchor.is_none() && !self.future.is_empty() => self.travel(true),
             Tab | CycleLink | Enter if self.anchor.is_none() => self.link(action != Enter),
             Back if self.anchor.is_none() => self.travel(false),
-            Cancel => self.anchor = None,
+            Cancel if self.anchor.is_some() => self.anchor = None,
+            Cancel => self.find.mark = None,
+            Repeat { reverse } => self.find_next(reverse, false),
             Yank => self.yank(&mut io::stdout().lock()),
             Select { linewise } => {
                 self.anchor = match self.anchor {
@@ -651,8 +662,18 @@ impl Pager {
             let mut text = String::new();
             self.draw_heading(y, side, &mut text);
             if let Some(&p) = positions.get(y) {
+                let bounds = match sel {
+                    Some(selection) => selection.bounds(p).map(layout::Highlight::Selected),
+                    None if side == 0 => self
+                        .find
+                        .mark
+                        .as_ref()
+                        .and_then(|m| m.bounds(p))
+                        .map(layout::Highlight::Found),
+                    _ => None,
+                };
                 let line = self.row(p);
-                line.draw(&mut text, cfg.style, sel.and_then(|s| s.bounds(p)));
+                line.draw(&mut text, cfg.style, bounds);
                 if let Some(g) = &line.graphic
                     && (g.offset == 0 || y == 0)
                 {
@@ -705,18 +726,28 @@ impl Pager {
                 .unwrap_or_default()
                 .to_string_lossy();
             format!(
-                "{} / {}   {}   t TOC  O HTML  q quit",
+                "{} / {}   {}   / find  t TOC  O HTML  q quit",
                 (self.cursor.block + 1).min(self.s.doc.len()),
                 self.s.doc.len(),
                 name
             )
         };
-        let status = if let Some(outline) = self.toc {
+        let prompt = self
+            .find
+            .input
+            .as_ref()
+            .map(|input| input.status(cfg.width));
+        let status = if let Some((ref line, _)) = prompt {
+            line.clone()
+        } else if !self.message.is_empty() {
+            // Put errors and the match number before the ID on narrow screens.
+            let mode = if self.toc.is_some() { "TOC" } else { mode };
+            layout::clean(&format!(" {mode}  {info}   {id}")).replace('\n', " ")
+        } else if let Some(outline) = self.toc {
             format!(
-                " TOC  {}/{}  j/k  Enter jump  t close  O HTML  {}",
+                " TOC  {}/{}  j/k  Enter jump  t close  O HTML",
                 outline.index + 1,
-                self.s.doc.headings.len(),
-                self.message
+                self.s.doc.headings.len()
             )
         } else {
             layout::clean(&format!(" {mode}  {id}   {info}")).replace('\n', " ")
@@ -728,7 +759,9 @@ impl Pager {
             layout::truncate(&status, cfg.width)
         )
         .unwrap();
-        if side == 0
+        if let Some((_, col)) = prompt {
+            write!(out, "\x1b[{};{}H\x1b[?25h", cfg.height + 1, col + 1).unwrap();
+        } else if side == 0
             && let Some(y) = positions.iter().position(|p| *p == self.cursor.line())
         {
             let cursor = self.cursor;
@@ -785,7 +818,6 @@ pub fn run(s: &Session, mut cfg: Config, mouse: bool, html_images: bool) -> io::
 
 fn read_loop(pager: &mut Pager, screen: &Screen, html_images: bool) -> io::Result<()> {
     let cfg = pager.cfg;
-    let mut browser = web::Launcher::default();
     pager.draw(None)?;
     while !STOP.load(Ordering::Relaxed) {
         if pager
@@ -805,6 +837,12 @@ fn read_loop(pager: &mut Pager, screen: &Screen, html_images: bool) -> io::Resul
         let selecting = pager.anchor.is_some();
         let mut clicked = false;
         match event {
+            Event::Key(k) if k.kind != KeyEventKind::Release && pager.find.input.is_some() => {
+                pager.edit_search(k);
+            }
+            Event::Paste(text) if pager.find.input.is_some() => {
+                pager.find.input.as_mut().unwrap().insert(&text);
+            }
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 let action = keys::decode(k, &mut pager.pending_g);
                 if action == Action::Browser {
@@ -813,15 +851,23 @@ fn read_loop(pager: &mut Pager, screen: &Screen, html_images: bool) -> io::Resul
                     } else {
                         pager.cursor.block
                     };
-                    pager.message = match browser.open(&pager.s, block, html_images) {
-                        Ok(()) => format!("Opening HTML at block {}", block + 1),
-                        Err(e) => format!("HTML: {e}"),
-                    };
+                    let source = &pager.s;
+                    match web::launch(
+                        &source.path,
+                        &source.library.root,
+                        source.doc.text(),
+                        html_images,
+                        source.progress.is_some(),
+                        Some(block),
+                    ) {
+                        Ok(()) => break,
+                        Err(e) => pager.message = format!("HTML: {e}"),
+                    }
                 } else if !pager.action(action) {
                     break;
                 }
             }
-            Event::Mouse(e) if screen.mouse => {
+            Event::Mouse(e) if screen.mouse && pager.find.input.is_none() => {
                 clicked = pager.drag.is_some() && matches!(e.kind, Mouse::Up(MouseButton::Left));
                 pager.mouse(e);
             }
@@ -872,8 +918,12 @@ mod tests {
         send(p, KeyEvent::new(Key::Char(c), Mods::CONTROL));
     }
     fn send(p: &mut Pager, event: KeyEvent) {
-        let action = keys::decode(event, &mut p.pending_g);
-        p.action(action);
+        if p.find.input.is_some() {
+            p.edit_search(event);
+        } else {
+            let action = keys::decode(event, &mut p.pending_g);
+            p.action(action);
+        }
         p.sync();
     }
     fn keys(p: &mut Pager, sequence: &str) {
@@ -907,6 +957,101 @@ mod tests {
             .map(|i| format!("**行** {i}"))
             .collect::<Vec<_>>()
             .join("\n\n")
+    }
+    fn search(p: &mut Pager, term: &str) {
+        keys(p, term);
+        key(p, Key::Enter);
+    }
+    #[test]
+    fn search_navigates_occurrences_and_preserves_selection_semantics() {
+        let s = reader("前言\n\nfoo [A+b](https://example.org) 中文 a+B\n\n末尾 a+b");
+        let mut p = Pager::new(&s, CFG);
+        search(&mut p, "/a+b");
+        assert_eq!((p.cursor.block, p.cursor.col), (1, 4));
+        assert!(p.message.contains("1/3"));
+        assert!(s.read(None, false).is_none());
+        let first = p.cursor;
+        keys(&mut p, "n");
+        let second = p.cursor;
+        assert_eq!((second.block, second.col), (1, 14));
+        keys(&mut p, "nn");
+        assert_eq!(p.cursor, first);
+        keys(&mut p, "N");
+        assert_eq!(p.cursor.block, 2);
+        ctrl(&mut p, 'o');
+        assert_eq!(p.cursor, first);
+        keys(&mut p, "l");
+        search(&mut p, "/a+b");
+        assert_eq!(p.cursor, second);
+        keys(&mut p, "h");
+        search(&mut p, "?a+b");
+        assert_eq!(p.cursor, first);
+        keys(&mut p, "n");
+        assert_eq!(p.cursor.block, 2);
+        keys(&mut p, "N");
+        assert_eq!(p.cursor, first);
+        keys(&mut p, "vll");
+        assert_eq!(s.read(None, false).unwrap()["text"], "A+b");
+        assert_eq!(yank(&mut p), "A+b");
+        key(&mut p, Key::Esc);
+        assert!(p.find.mark.is_none());
+        keys(&mut p, "ggv");
+        search(&mut p, "/中文");
+        assert_eq!(s.read(None, false).unwrap()["text"], "前言\n\nfoo A+b 中");
+    }
+    #[test]
+    fn search_edit_cancel_resize_and_hidden_blocks() {
+        let s = reader(&long());
+        let mut p = Pager::new(&s, CFG);
+        assert!(s.doc.search.lock().unwrap().is_none());
+        keys(&mut p, "/qO?n");
+        key(&mut p, Key::Esc);
+        assert!(p.find.input.is_none());
+        assert_eq!(p.cursor, Point::default());
+        assert!(s.doc.search.lock().unwrap().is_none());
+        keys(&mut p, "/行 405👩‍💻");
+        key(&mut p, Key::Backspace);
+        key(&mut p, Key::Left);
+        keys(&mut p, "9");
+        key(&mut p, Key::Enter);
+        assert_eq!(p.cursor.block, 4095);
+        assert!(!p.cache.contains(&2200));
+        assert!(p.cache.len() <= CFG.height + 1);
+        p.resize(Config { width: 4, ..CFG });
+        let m = p.find.mark.as_ref().unwrap();
+        assert_eq!(m.bounds(m.start), Some((0, 1)));
+        assert_eq!(m.bounds(Point { row: 1, ..m.start }), Some((0, 3)));
+        let pos = p.cursor;
+        search(&mut p, "/unmatched");
+        assert_eq!(p.cursor, pos);
+        assert!(p.message.contains("Not found"));
+        assert!(p.find.mark.is_none());
+    }
+    #[test]
+    fn search_maps_objects_wrapped_tables_and_code() {
+        let s = reader(
+            "中$x^2$[字](file.dat) text\n\n![小猫](cat.png)\n\n| left | right |\n|----|----|\n|hello long text|ALPHA|\n|second|BETA|\n\n~~~rs\nlet x = \"BETA\";\n~~~",
+        );
+        for width in [7, 12, 46] {
+            let mut p = Pager::new(&s, Config { width, ..CFG });
+            search(&mut p, "/x^2");
+            assert_eq!((p.cursor.block, p.cursor.col), (0, 2));
+            search(&mut p, "/text");
+            keys(&mut p, "v");
+            assert_eq!(yank(&mut p), "t");
+            search(&mut p, "/小猫");
+            assert_eq!((p.cursor.block, p.cursor.row), (1, 0));
+            search(&mut p, "/alpha");
+            keys(&mut p, "v");
+            assert_eq!(yank(&mut p), "A", "width {width}");
+            search(&mut p, "/beta");
+            assert_eq!(p.cursor.block, 2);
+            keys(&mut p, "v");
+            assert_eq!(yank(&mut p), "B");
+            keys(&mut p, "nv");
+            assert_eq!(p.cursor.block, 3);
+            assert_eq!(yank(&mut p), "B");
+        }
     }
 
     #[test]

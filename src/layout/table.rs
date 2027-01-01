@@ -1,5 +1,5 @@
 //! Size columns in terminal cells, then wrap each cell independently.
-use super::{BOLD, CYAN, DECORATION, DIM, Lines, Row, Session, Style, render_events};
+use super::{BOLD, CYAN, DECORATION, DIM, GENERATED, Lines, Row, Session, Style, render_events};
 use pulldown_cmark::{Alignment, Event, Tag, TagEnd};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
@@ -30,7 +30,11 @@ pub(super) fn render(
                     .by_ref()
                     .take_while(|e| !matches!(e, Event::End(TagEnd::TableCell)))
                     .collect();
-                let cell = render_events(s, inline, unwrapped, true);
+                let mut cell = render_events(s, inline, unwrapped, true);
+                let number = 1 + records.len() * align.len() + record.len();
+                for run in cell.iter_mut().flat_map(|row| &mut row.runs) {
+                    run.style.cell = number as u32;
+                }
                 let width = &mut widths[record.len()];
                 for line in &cell {
                     *width = (*width).max(line.width);
@@ -44,7 +48,7 @@ pub(super) fn render(
             _ => {}
         }
     }
-    let Some(header) = records.first() else {
+    let Some((header, body)) = records.split_first_mut() else {
         return;
     };
     let limit = out.width();
@@ -53,7 +57,7 @@ pub(super) fn render(
     // Keep narrow columns intact. Drop separator padding before giving up
     // on the grid, and refuse to squeeze long text below four cells.
     if needed(4) + gaps > limit && widths.len() > 1 {
-        stacked(out, header, &records[1..]);
+        stacked(out, header, body);
         return;
     }
     let padded = needed(8) + gaps * 3 <= limit;
@@ -89,14 +93,14 @@ fn rule(out: &mut Lines, widths: &[usize], padded: bool) {
         &line,
         line.width(),
         &Style {
-            attrs: DIM,
+            attrs: DIM | GENERATED,
             ..Style::default()
         },
     );
     out.newline();
 }
 
-fn stacked(out: &mut Lines, header: &[Cell], records: &[Vec<Cell>]) {
+fn stacked(out: &mut Lines, header: &mut [Cell], records: &[Vec<Cell>]) {
     let width = out.width();
     let label = header
         .iter()
@@ -108,11 +112,17 @@ fn stacked(out: &mut Lines, header: &[Cell], records: &[Vec<Cell>]) {
     let widths = [label, width.saturating_sub(label + 3)];
     let align = [Alignment::Left; 2];
     if records.is_empty() {
-        for cell in header {
+        for cell in header.iter() {
             draw_record(out, [cell], &[width], &align, false, 1);
         }
     }
     for (n, record) in records.iter().enumerate() {
+        if n == 1 {
+            // The repeated labels are copies of the first header.
+            for run in header.iter_mut().flatten().flat_map(|row| &mut row.runs) {
+                run.style.attrs |= GENERATED;
+            }
+        }
         if n > 0 {
             rule(out, &[width], false);
         }
@@ -200,7 +210,7 @@ fn draw_record<'a>(
     let sep = if padded { " │ " } else { "│" };
     let normal = Style::default();
     let border = Style {
-        attrs: DIM,
+        attrs: DIM | GENERATED,
         ..Style::default()
     };
     for y in 0..columns.iter().map(|c| c.len()).max().unwrap_or_default() {

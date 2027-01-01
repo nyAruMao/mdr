@@ -7,7 +7,7 @@ description = "Markdown reader for terminals and browsers with live selections"
 publish = false
 include = [
     "src/**", "Cargo.toml", "Cargo.lock",
-    "README.md", "README.en.md", "docs/**", "demo.md", "waves.png",
+    "README.md", "README.en.md", "docs/**", "integrations/kitty/mdr.py", "demo.md", "waves.png",
 ]
 
 [dependencies]

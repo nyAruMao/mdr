@@ -1,4 +1,5 @@
 //! Only the embedded frontend and this document's chunks are reachable.
+mod activation;
 mod launcher;
 use crate::{
     STOP,
@@ -6,12 +7,12 @@ use crate::{
     document::{Index, alt_text},
     layout::Location,
     links::external,
-    math, picture,
+    math, picture, search,
     session::{self, Session, Span},
     state,
 };
 use anyhow::Result;
-pub use launcher::{Launcher, Tabs, launch, open_browser};
+pub use launcher::{Tabs, launch, open_browser};
 use pulldown_cmark::{CowStr, Event, Tag, TagEnd, html};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -418,16 +419,17 @@ impl Reader {
         if req.method() == &Method::Post {
             let progress = state.progress.as_ref().filter(|_| path == "progress");
             let width_request = path == "width";
-            if (progress.is_none() && !matches!(path, "selection" | "width"))
+            let search_request = path == "search";
+            if (progress.is_none() && !matches!(path, "selection" | "width" | "search"))
                 || header("Origin") != format!("http://{}", self.host)
                 || header("Content-Type").split(';').next() != Some("application/json")
             {
                 return fail(req, 403);
             }
-            let max = if path != "selection" {
-                512
-            } else {
-                4 * 1024 * 1024
+            let max = match path {
+                "selection" => 4 * 1024 * 1024,
+                "search" => 4096,
+                _ => 512,
             };
             if !req.body_length().is_some_and(|n| (1..=max).contains(&n)) {
                 return fail(req, 413);
@@ -441,6 +443,32 @@ impl Reader {
                 || bytes.len() > max
             {
                 return fail(req, 400);
+            }
+            if search_request {
+                #[derive(Deserialize)]
+                struct Find {
+                    query: String,
+                    from: usize,
+                    backwards: bool,
+                    index: Option<usize>,
+                }
+                let Ok(find) = serde_json::from_slice::<Find>(&bytes) else {
+                    return fail(req, 400);
+                };
+                let Some(results) = search::Search::new(&state.doc, &find.query) else {
+                    return fail(req, 400);
+                };
+                let index = find.index.unwrap_or_else(|| {
+                    let range = results.in_block(find.from);
+                    let boundary = if find.backwards {
+                        range.end
+                    } else {
+                        range.start
+                    };
+                    results.index_at(boundary, find.backwards)
+                });
+                let hit = results.hit(&state.doc, index);
+                return reply(req, 200, JSON, serde_json::to_string(&hit).unwrap());
             }
             if width_request {
                 let Some(width) = serde_json::from_slice::<u8>(&bytes)

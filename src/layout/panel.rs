@@ -1,5 +1,5 @@
 //! Keep the gutter, padding and language out of cursor and selection coordinates.
-use super::{Lines, Row, clean};
+use super::{Highlight, Lines, MATCH_COLOR, Row, clean};
 use crate::code::{self, Tone};
 use std::{fmt::Write, sync::Arc};
 use unicode_width::UnicodeWidthStr;
@@ -58,13 +58,10 @@ impl Row {
         self.panel.as_ref().map_or(0, |p| p.inset)
     }
 
-    pub(super) fn draw_code(
-        &self,
-        out: &mut String,
-        panel: &Panel,
-        highlight: Option<(usize, usize)>,
-    ) {
-        out.push_str("\x1b[48;2;26;34;43m\x1b[38;2;88;173;156m");
+    pub(super) fn draw_code(&self, out: &mut String, panel: &Panel, highlight: Option<Highlight>) {
+        const BACKGROUND: &str = "\x1b[48;2;26;34;43m";
+        out.push_str(BACKGROUND);
+        out.push_str("\x1b[38;2;88;173;156m");
         if panel.inset > 0 {
             out.push('▎');
             if panel.inset == 2 {
@@ -73,8 +70,19 @@ impl Row {
         }
         let mut active = None;
         let mut selected = false;
+        let search = matches!(highlight, Some(Highlight::Found(_)));
         for (x, g, run) in self.cells() {
-            if active != Some(run.tone) {
+            let marked = highlight.is_some_and(|h| h.covers(x));
+            if marked != selected {
+                if search {
+                    out.push_str(if marked { MATCH_COLOR } else { BACKGROUND });
+                    active = None;
+                } else {
+                    out.push_str(if marked { "\x1b[7m" } else { "\x1b[27m" });
+                }
+                selected = marked;
+            }
+            if !(search && marked) && active != Some(run.tone) {
                 let rgb = match run.tone {
                     Tone::Plain => "217;226;235",
                     Tone::Keyword => "206;170;255",
@@ -87,15 +95,10 @@ impl Row {
                 write!(out, "\x1b[38;2;{rgb}m").unwrap();
                 active = Some(run.tone);
             }
-            let invert = highlight.is_some_and(|(a, b)| (a..=b).contains(&x));
-            if invert != selected {
-                out.push_str(if invert { "\x1b[7m" } else { "\x1b[27m" });
-                selected = invert;
-            }
             out.push_str(g);
         }
         if selected {
-            out.push_str("\x1b[27m");
+            out.push_str(if search { BACKGROUND } else { "\x1b[27m" });
         }
         let free = panel.width.saturating_sub(self.width + panel.inset);
         if panel.label.is_empty() {

@@ -21,7 +21,9 @@ echo 'Inline math $x_i^2$' | mdr -
 | `0` / `$` | Start or end of line |
 | `[` / `]` | Previous or next heading |
 | `t` | Toggle the outline with the current heading highlighted and the current passage in view |
-| `O` | Open the current or previewed block in the browser |
+| `/` / `?` | Search forward or backward, then press Enter to jump |
+| `n` / `N` | Repeat the search in the same or opposite direction |
+| `O` | Open the current or previewed passage in the browser and exit the pager |
 | Enter / Shift-Tab | Follow a link or cycle through links in the current block |
 | Ctrl-O or Backspace | Go back |
 | Tab or Ctrl-I | Go forward, or cycle links if there is no forward history |
@@ -30,13 +32,40 @@ echo 'Inline math $x_i^2$' | mdr -
 | Ctrl-U / Ctrl-D | Scroll half a page up or down |
 | `q` or Ctrl-C | Quit and restore the terminal |
 
+### Search
+
+Both views search the entire current document, including passages you haven't visited. Type `/word` and press Enter to search forward from your position. Use `?` to search backward. Each occurrence has a number. Results wrap around. Esc cancels editing or clears the highlight. You can still use `n` and `N` to continue searching.
+
+Search treats the query as literal text, ignores case and treats runs of whitespace as a single space. Matches can cross lines and inline formatting within one block. The maximum query size is 512 UTF-8 bytes. Search link labels, image descriptions and the original TeX for formulas. A match inside a formula or image points to the whole object.
+
+In the terminal you can paste, edit with arrows, Home, End and Backspace, or recall the previous query with ↑. A search highlight is independent of your [live selection](selections.en.md). Searching in `v` or `V` mode extends the selection to the match.
+
 ### Outline and preview
 
 The preview starts at the cursor. Moving through the outline with `j/k`, arrows, the wheel, paging keys or `gg/G` previews the start of a chapter. Click a heading or press Enter to jump. Esc, `q` or `t` returns to the original location and selection. Narrow windows show the outline alone.
 
-Press `O` to open the current passage or outline preview in a separate browser reader. It keeps a snapshot of the file and its own [selection](selections.en.md). You can switch books or quit the terminal and keep reading in the browser.
+### Switch to the browser
 
-Pressing `O` again on the same document reuses the running browser reader. It shuts down about six seconds after the last tab closes, allowing time to refresh the page.
+Press `O` to open the current passage or outline preview in your browser. The pager saves pending progress, restores the terminal and exits. If the opener fails to start or reports an error within half a second, the pager keeps your place and selection. Some launchers stay open for the lifetime of the browser. The pager waits up to half a second and cannot report later errors.
+
+The browser service runs independently with its own snapshot and [selection](selections.en.md). It shuts down about six seconds after the last tab closes, allowing time to refresh the page.
+
+#### Kitty on Wayland
+
+mdr passes an existing `XDG_ACTIVATION_TOKEN` to the browser opener. On Linux, Kitty can request a fresh token when you press `O` through an optional [watcher](../integrations/kitty/mdr.py). To enable it, run this command from the repository root.
+
+```sh
+install -Dm644 integrations/kitty/mdr.py ~/.config/kitty/mdr.py
+```
+
+Add the following lines to `~/.config/kitty/kitty.conf` and restart Kitty.
+
+```conf
+watcher mdr.py
+env MDR_KITTY_ACTIVATION=1
+```
+
+The watcher responds only to a foreground `mdr` process in the focused window. It uses Kitty's own Python runtime and requires no remote control. If the token is unavailable, the page still opens. The browser and the [Wayland compositor](https://wayland.app/protocols/xdg-activation-v1) decide whether focus moves. Remove the two lines and restart Kitty to disable the watcher.
 
 ### Mouse
 
@@ -52,7 +81,9 @@ The width button next to the theme switch opens **阅读宽度**. Choose standar
 
 The outline starts closed. Press `t` or click the sidebar button at the top left to toggle it. Click an arrow to fold or expand a section, or a heading to jump to it. On narrow screens, selecting a heading or pressing Esc closes the outline.
 
-Use the browser's Back and Forward controls to revisit a passage. Press `gg` or `G` to jump to the beginning or end. Browser search covers only the parts currently loaded. Use `ggVG` and Ctrl-C to copy the entire document.
+Click the magnifying glass or press `/`, `?`, Ctrl-F or Cmd-F for [full-document search](#search). Press Enter to jump. Use `n`, `N` or the arrow buttons to move between matches. The browser's native Find menu item covers only the loaded sections.
+
+Use the browser's Back and Forward controls to revisit a passage. Press `gg` or `G` to jump to the beginning or end. Use `ggVG` and Ctrl-C to copy the entire document.
 
 ## Links
 

@@ -28,7 +28,7 @@ def mouse(button, x, y, up=False):
 
 
 @contextmanager
-def reader(path, *args, report_column=None, state=None, hangup=False):
+def reader(path, *args, report_column=None, state=None, hangup=False, exit_key=b"q", activation=None):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 50, 500, 200))
     original = termios.tcgetattr(slave)
@@ -36,6 +36,9 @@ def reader(path, *args, report_column=None, state=None, hangup=False):
     isolated = TemporaryDirectory()
     env["XDG_STATE_HOME"] = str(state or isolated.name)
     env.pop("KITTY_WINDOW_ID", None)
+    if activation:
+        env.update(KITTY_WINDOW_ID="1", KITTY_PID=str(os.getpid()), MDR_KITTY_ACTIVATION="1",
+                   WAYLAND_DISPLAY="test-display")
     env["TERM"] = "xterm-kitty" if report_column is not None else "xterm-256color"
     process = subprocess.Popen([BIN, path, *args], stdin=slave, stdout=slave, stderr=slave, env=env)
     buf = bytearray()
@@ -46,6 +49,7 @@ def reader(path, *args, report_column=None, state=None, hangup=False):
             os.write(master, keys)
         deadline = time.monotonic()+4
         reported = False
+        activated = False
         while time.monotonic() < deadline:
             if select.select([master], [], [], 0.01)[0]:
                 buf.extend(os.read(master, 65536))
@@ -53,6 +57,11 @@ def reader(path, *args, report_column=None, state=None, hangup=False):
                     assert report_column is not None
                     os.write(master, f"\033[1;{report_column}R".encode())
                     reported = True
+                if activation and not activated:
+                    request = re.search(rb"\033]1337;SetUserVar=mdr_activation=([^\x07]+)\x07", buf)
+                    if request:
+                        activation(process.pid, b64decode(request[1]).decode())
+                        activated = True
             elif marker in buf:
                 break
             elif process.poll() is not None:
@@ -71,8 +80,9 @@ def reader(path, *args, report_column=None, state=None, hangup=False):
             master = None
             assert process.wait(timeout=3) == 0
             return
-        last = frame(b"q", b"\033[?1049l")
+        last = frame(exit_key, b"\033[?1049l")
         assert b"\033[?25h" in last
+        assert b"\033[?2004l" in last
         assert (b"\033[?1006l" in last) == ("--no-mouse" not in args)
         assert process.wait(timeout=3) == 0
         assert termios.tcgetattr(slave) == original
@@ -368,6 +378,27 @@ def check_yank(temp):
 
 
 def check(temp):
+    path = Path(temp) / "search.md"
+    path.write_text("start\n\n" + "padding\n\n" * 250 + "甲 **中文** hit HIT\n\nend")
+    with reader(path, "--images", "off") as frame:
+        assert b"\033[?2004h" in frame.first
+        assert b"/" in frame(b"/")
+        # Pasted motion keys and newlines must never launch/quit the reader.
+        assert b"qO ?" in frame(b"\033[200~qO\n?\033[201~")
+        frame(b"\033")
+        result = frame("/中文\r".encode())
+        assert b"[1/1]" in result and b"48;2;255;207;99m" in result
+        assert query("--selection") is None
+        frame(b"vl")
+        assert query("--selection")["text"] == "中文"
+        frame(b"\033")
+        assert b"[1/2]" in frame(b"/hit\r")
+        assert b"[2/2]" in frame(b"n")
+        assert b"[1/2]" in frame(b"N")
+        assert b"Not found" in frame(b"/qO\r")
+        frame(b"v")
+        assert query("--selection")["text"] == "h"
+    assert not query("--sessions")
     path = Path(temp) / "mouse.md"
     path.write_text("你👩‍💻好 hello\n\n[链接](#end)\n\n" +
                     "\n\n".join(f"line {i}" for i in range(200)) + "\n\n## 完成 {#end}")

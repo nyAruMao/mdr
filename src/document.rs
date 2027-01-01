@@ -106,6 +106,7 @@ fn anchor_prefix(text: &str) -> Option<(&str, &str)> {
 
 pub struct Index {
     text: String,
+    pub(crate) search: std::sync::Mutex<Option<std::sync::Arc<crate::search::Search>>>,
     lines: Vec<usize>,
     pub blocks: Vec<Block>,
     pub starts: Vec<usize>,
@@ -398,6 +399,7 @@ impl Index {
         let footnotes = anchors.footnotes(citations, definitions);
         Self {
             text,
+            search: Default::default(),
             lines,
             blocks,
             starts,

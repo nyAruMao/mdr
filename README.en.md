@@ -19,7 +19,7 @@ mdr demo.md          # Terminal
 mdr demo.md --html   # Browser
 ```
 
-In the terminal, press `t` for the outline, `O` to open the current passage in your browser, or `q` to quit. Drag to select text and press `y` to copy.
+Press `/` to search the document, Enter to jump, and `n` or `N` to move between matches. Use `t` for the outline. Drag to select text and press `y` to copy. In the terminal, `O` [switches to the browser](docs/reading.en.md#switch-to-the-browser) and exits the pager. Press `q` to quit directly.
 
 ## Guides
 

@@ -8,6 +8,8 @@ pub(super) enum Action {
     Cancel,
     Contents,
     Browser,
+    Find { backwards: bool },
+    Repeat { reverse: bool },
     Up,
     Down,
     Left,
@@ -62,6 +64,12 @@ pub(super) fn decode(event: KeyEvent, pending_g: &mut bool) -> Action {
         (Key::Esc, _) => Cancel,
         (Key::Char('t'), false) => Contents,
         (Key::Char('O'), false) => Browser,
+        (Key::Char('/' | '?'), false) => Find {
+            backwards: event.code == Key::Char('?'),
+        },
+        (Key::Char('n' | 'N'), false) => Repeat {
+            reverse: event.code == Key::Char('N'),
+        },
         (Key::Char('o' | 'h'), true) | (Key::Backspace, _) => Back,
         (Key::Tab, _) | (Key::Char('i'), true) => Tab,
         (Key::BackTab, _) => CycleLink,

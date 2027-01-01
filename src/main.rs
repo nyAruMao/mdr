@@ -7,6 +7,7 @@ mod pager;
 mod picture;
 mod preview;
 mod progress;
+mod search;
 mod session;
 mod state;
 mod tty;
@@ -134,10 +135,7 @@ fn run() -> Result<()> {
     };
     let progress = !stdin && !args.no_progress;
     if args.html && !args.no_open && !args.watch {
-        let (url, _waiter) = web::launch(&path, &root, &text, images, progress)?;
-        writeln!(io::stdout(), "{url}")?;
-        web::open_browser(&url).context("could not open browser")?;
-        return Ok(());
+        return web::launch(&path, &root, &text, images, progress, None);
     }
     let mut state = Session::new(
         Index::build(text, 64),

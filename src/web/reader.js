@@ -30,7 +30,7 @@ function markRange(active) {
     }
   }
 }
-let current = 0, mode = "", anchor, head, caret, notice;
+let current = 0, mode = "", anchor, head, caret, notice, activeHit;
 
 function blockOf(node) {
   return (node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement)?.closest(".block");
@@ -215,6 +215,7 @@ function register(index) {
     const id = +block.dataset.id;
     blocks[id] = block;
     block.classList.toggle("active", id === current);
+    if (activeHit?.block === id) showHit(block, activeHit, false);
   }
   if (article.dataset.images === "on") {
     for (const code of chunks[index].querySelectorAll('pre > code[class~="language-mermaid" i]')) {
@@ -233,10 +234,14 @@ function prune() {
     if (navigating.has(index) || nearby.has(index) || (inReader() && selection.containsNode(chunk, true)) ||
         (mode && chunk.contains(blocks[current]))) continue;
     if (chunk.contains(blocks[current])) {
+      // Focus changes can trigger selectionchange and pruning before the
+      // intersection observer has caught up with a long jump.
+      if (currentVisible()) continue;
       caret = null;
       CSS.highlights?.delete("caret");
     }
     chunk.style.height = chunk.getBoundingClientRect().height + "px";
+    if (activeHit && chunk.contains(blocks[activeHit.block])) CSS.highlights?.delete("found");
     for (const pre of chunk.querySelectorAll("pre")) {
       diagrams.unobserve(pre);
       visibleDiagrams.delete(pre);
@@ -254,10 +259,21 @@ async function load(index) {
     try {
       const response = await fetch("chunk/" + index);
       if (!response.ok) throw Error();
+      const html = await response.text();
       const chunk = chunks[index];
-      chunk.innerHTML = await response.text();
+      // A preceding placeholder can finish loading just after a jump, when
+      // native scroll anchoring is suppressed. Compensate only for the
+      // remaining displacement of the visible passage.
+      const anchor = currentVisible() ? blocks[current] : visibleBlock();
+      const above = anchor && +anchor.parentNode.dataset.index > index;
+      const top = above && anchor.getBoundingClientRect().top;
+      chunk.innerHTML = html;
       chunk.style.height = "";
       register(index);
+      if (above) {
+        const shift = anchor.getBoundingClientRect().top - top;
+        if (Math.abs(shift) >= 1) scrollBy(0, shift);
+      }
       progress();
       if (waitingForBlock) rememberPosition(waitingForBlock);
       return true;
@@ -312,13 +328,12 @@ function reset() {
 }
 
 let navigation = 0, generation = 0, keysPending = 0, keyQueue = Promise.resolve();
-async function jump(i, remember = false, interaction = performance.now(), fragment = "") {
-  const token = ++navigation;
+async function jump(i, remember = false, interaction = performance.now(), fragment = "", token = ++navigation) {
+  const from = remember && i !== current ? readingPosition() : null;
   if (!blocks[i] && !await ensure(i)) return;
   if (token !== navigation) return;
   if (remember && i !== current) {
-    const from = currentVisible() ? blocks[current] : visibleBlock();
-    history.replaceState({block: from ? +from.dataset.id : current, offset: from?.getBoundingClientRect().top}, "");
+    history.replaceState({block: from?.block ?? current, offset: from?.top}, "");
     const hash = names.get(i);
     history.pushState({block: i}, "", fragment || (hash ? "#" + encodeURIComponent(hash) : location.pathname));
   }
@@ -919,8 +934,175 @@ function cancelMotions() {
 }
 document.addEventListener("pointerdown", cancelMotions, true);
 
+// The server searches the full Markdown snapshot. Only the destination
+// block needs a DOM range. Keep the highlight independent of getSelection().
+const findBar = $("#find-bar"), findQuery = $("#find-query"), findCount = $("#find-count");
+let lastFind, findBackwards = false;
+function toggleFind(show, backwards = false) {
+  cancelMotions();
+  findBar.hidden = !show;
+  $("#find-toggle").setAttribute("aria-expanded", show);
+  if (show) {
+    if (narrow.matches && !toc.hidden) showOutline(false);
+    findBackwards = backwards;
+    findQuery.placeholder = backwards ? "向前搜索，回车跳转" : "搜索全文，回车跳转";
+    findQuery.focus();
+    findQuery.select();
+  } else {
+    clearHit();
+    article.focus({preventScroll: true});
+  }
+}
+
+function clearHit() {
+  activeHit = undefined;
+  CSS.highlights?.delete("found");
+  for (const el of article.querySelectorAll(".found-object")) el.classList.remove("found-object");
+}
+
+function showHit(block, hit, reveal = true) {
+  clearHit();
+  activeHit = hit;
+  const range = document.createRange();
+  let offset = 0, first;
+  // Source positions omit whitespace, whose representation differs between
+  // text nodes, table cells and the terminal. DOM endpoints use UTF-16.
+  function visit(node) {
+    if (offset >= hit.end) return;
+    const text = node.nodeType === Node.TEXT_NODE;
+    if (!text && !node.hasAttribute("data-literal")) {
+      for (const child of node.childNodes) {
+        visit(child);
+        if (offset >= hit.end) break;
+      }
+      return;
+    }
+    const value = text ? node.data : node.dataset.alt ?? node.dataset.literal;
+    let i = 0;
+    for (const c of value) {
+      const start = i;
+      i += c.length;
+      if (/\p{White_Space}/u.test(c)) continue;
+      if (offset === hit.start) {
+        first = text ? node.parentElement : node;
+        if (text) range.setStart(node, start);
+        else range.setStartBefore(node);
+      }
+      if (!text && offset >= hit.start) node.classList.add("found-object");
+      if (++offset === hit.end) {
+        if (text) range.setEnd(node, i);
+        else range.setEndAfter(node);
+        break;
+      }
+    }
+  }
+  visit(block);
+  if (!first || range.collapsed) return;
+  if (CSS.highlights) CSS.highlights.set("found", new Highlight(range));
+  else first.classList.add("found-object");
+  const diagram = first.closest("pre:has(code.language-mermaid)");
+  if (diagram) diagram.classList.add("found-object");
+  if (!reveal) return;
+  caret = range.cloneRange();
+  caret.collapse(true);
+  const rect = range.getClientRects()[0] ?? first.getBoundingClientRect();
+  const pane = first.closest(".table-scroll, pre > code");
+  if (pane) {
+    const box = pane.getBoundingClientRect();
+    if (rect.left < box.left || rect.right > box.right) {
+      pane.scrollLeft += rect.left - box.left - box.width / 3;
+    }
+  }
+  if (rect.height) scrollBy(0, rect.top - (innerHeight - Math.min(rect.height, innerHeight / 2)) / 2);
+}
+
+async function searchDocument(query, backwards, repeat, interaction) {
+  if (!query) return;
+  const token = ++navigation;
+  const origin = currentVisible() ? current : +(visibleBlock()?.dataset.id ?? current);
+  const previous = lastFind?.hit;
+  let index;
+  if (repeat && previous && previous.block === origin && lastFind.query === query) {
+    index = (previous.index + (backwards ? -1 : 1) + previous.total) % previous.total;
+  }
+  findBar.hidden = false;
+  $("#find-toggle").setAttribute("aria-expanded", true);
+  findQuery.value = query;
+  findCount.textContent = "…";
+  try {
+    const response = await fetch("search", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({query, from: origin, backwards, index})
+    });
+    if (!response.ok) throw Error();
+    const hit = await response.json();
+    if (token !== navigation) return;
+    lastFind = {query, hit, backwards: findBackwards};
+    if (!hit) {
+      clearHit();
+      findCount.textContent = "无结果";
+      return;
+    }
+    if (!await jump(hit.block, true, interaction, "", token)) {
+      if (navigation === token) findCount.textContent = "加载失败";
+      return;
+    }
+    if (navigation !== token) return;
+    showHit(blocks[hit.block], hit);
+    rememberPosition(interaction);
+    findCount.textContent = hit.index + 1 + " / " + hit.total;
+  } catch {
+    if (token === navigation) findCount.textContent = "搜索失败";
+  }
+}
+
+function submitFind(backwards) {
+  const query = findQuery.value.trim();
+  if (!query || new TextEncoder().encode(query).length > 512) {
+    findCount.textContent = query ? "搜索词过长" : "";
+    findQuery.focus();
+    return;
+  }
+  cancelMotions();
+  const repeat = lastFind?.query === query && findCount.textContent !== "";
+  article.focus({preventScroll: true});
+  keyQueue = searchDocument(query, backwards, repeat, performance.now());
+}
+$("#find-toggle").onclick = () => toggleFind(true);
+$("#find-close").onclick = () => toggleFind(false);
+$("#find-prev").onclick = () => submitFind(true);
+findBar.onsubmit = event => { event.preventDefault(); submitFind(false); };
+findQuery.oninput = () => {
+  cancelMotions();
+  findCount.textContent = "";
+};
+
 document.addEventListener("keydown", async event => {
-  if (widthPanel.matches(":popover-open")) return;
+  if (widthPanel.matches(":popover-open") || event.isComposing) return;
+  const mod = event.ctrlKey || event.metaKey;
+  if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    toggleFind(true);
+    return;
+  }
+  if (!findBar.hidden && event.key === "Escape" && (findBar.contains(event.target) || (!mode && !inReader()))) {
+    event.preventDefault();
+    toggleFind(false);
+    return;
+  }
+  if (event.target === findQuery || (!findBar.hidden && event.target === article && !mode)) {
+    if (event.key === "Enter" && !mod && !event.altKey) {
+      event.preventDefault();
+      submitFind(findBackwards !== event.shiftKey);
+      return;
+    }
+    if (event.target === findQuery) return;
+  }
+  if (!mod && !event.altKey && (event.key === "/" || event.key === "?")) {
+    event.preventDefault();
+    toggleFind(true, event.key === "?");
+    return;
+  }
   if ((virtual || keysPending) && (event.ctrlKey || event.metaKey) && !event.altKey &&
       !event.shiftKey && event.key.toLowerCase() === "c") {
     event.preventDefault();
@@ -941,7 +1123,7 @@ document.addEventListener("keydown", async event => {
     } catch { message("无法复制选区"); }
     return;
   }
-  if (!totalBlocks || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+  if (!totalBlocks || mod || event.altKey) return;
   const key = ({ArrowLeft: "h", ArrowRight: "l", ArrowDown: "j", ArrowUp: "k"})[event.key] || event.key;
   if (key === "t" && headings.length) {
     event.preventDefault();
@@ -958,7 +1140,7 @@ document.addEventListener("keydown", async event => {
     reset();
     return;
   }
-  if (!["h", "j", "k", "l", "v", "V", "y", "g", "G", "[", "]", "o", "0", "$", "Backspace"].includes(key)) {
+  if (!["h", "j", "k", "l", "v", "V", "y", "g", "G", "[", "]", "o", "0", "$", "Backspace", "n", "N"].includes(key)) {
     if (!event.repeat && key !== "Shift") pendingG = false;
     return;
   }
@@ -982,6 +1164,11 @@ async function motion(key, repeat, epoch, interaction) {
   const goStart = key === "g" && pendingG;
   pendingG = key === "g" && !goStart;
   if (key === "y") return repeat ? undefined : yank(epoch);
+  if (key === "n" || key === "N") {
+    if (!lastFind) return message("请先按 / 搜索");
+    findBackwards = lastFind.backwards;
+    return searchDocument(lastFind.query, lastFind.backwards !== (key === "N"), true, interaction);
+  }
   if (!mode && key === "Backspace" && (history.state || location.pathname.includes("/doc/"))) {
     history.back();
     return;
